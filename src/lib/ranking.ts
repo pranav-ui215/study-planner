@@ -36,6 +36,7 @@ export interface RankingResult {
   topics: RankedTopic[];
   unassignedQuestions: QuestionRecord[];
   excludedCount: number;
+  hiddenTopicCount: number;
   fallbackNotice: string | null;
 }
 
@@ -48,7 +49,8 @@ export function computeTopicRankings(params: {
   includeMidTermInTermEnd: boolean;
   sortBy: "papers" | "marks";
 }): RankingResult {
-  const { papers, questions, examMode, coveredTopicKeys, includeMidTermInTermEnd, sortBy } = params;
+  const { syllabus, papers, questions, examMode, coveredTopicKeys, includeMidTermInTermEnd, sortBy } =
+    params;
 
   const midTermPapers = papers.filter((p) => p.paperType === "mid-term");
   const termEndPapers = papers.filter((p) => p.paperType === "term-end");
@@ -57,11 +59,14 @@ export function computeTopicRankings(params: {
   let sourceMode: RankingSourceMode = "empty";
   let fallbackNotice: string | null = null;
   let filterToCovered = false;
+  const hasSyllabus = Boolean(syllabus && syllabus.units.length > 0);
 
   if (examMode === "mid-term") {
     if (midTermPapers.length > 0) {
       scopedPapers = midTermPapers;
       sourceMode = "mid-term-papers";
+      // In Mid-term mode, respect Syllabus checkboxes even for mid-term papers.
+      filterToCovered = hasSyllabus;
     } else if (termEndPapers.length > 0) {
       scopedPapers = termEndPapers;
       sourceMode = "term-end-fallback";
@@ -70,6 +75,7 @@ export function computeTopicRankings(params: {
         "No Mid-term papers uploaded yet. Showing rankings from Term-end papers filtered to your ticked covered topics.";
     }
   } else {
+    // Term-end mode always ignores Mid-term topic ticks.
     if (includeMidTermInTermEnd) {
       scopedPapers = papers;
       sourceMode = papers.length > 0 ? "all-papers" : "empty";
@@ -87,6 +93,7 @@ export function computeTopicRankings(params: {
       topics: [],
       unassignedQuestions: [],
       excludedCount: questions.length,
+      hiddenTopicCount: 0,
       fallbackNotice,
     };
   }
@@ -94,22 +101,32 @@ export function computeTopicRankings(params: {
   const scopedPaperIds = new Set(scopedPapers.map((p) => p.id));
   const candidates = questions.filter((q) => scopedPaperIds.has(q.paperId));
 
-  const includedQuestions = filterToCovered
-    ? candidates.filter((q) => coveredTopicKeys.has(topicKey(q.unit, q.topic)))
-    : candidates;
-
-  const excludedCount = candidates.length - includedQuestions.length;
-
-  // Separate unassigned questions (missing unit or topic) so they never appear as a ranked topic.
-  const assignedQuestions: QuestionRecord[] = [];
+  // Separate unassigned questions FIRST so they always appear only in Unassigned
+  // (never inside a ranked topic, and never silently hidden by Mid-term ticks).
   const unassignedQuestions: QuestionRecord[] = [];
-  for (const q of includedQuestions) {
+  const assignedCandidates: QuestionRecord[] = [];
+  for (const q of candidates) {
     if (q.unit === null || !q.topic?.trim()) {
       unassignedQuestions.push(q);
+    } else {
+      assignedCandidates.push(q);
+    }
+  }
+
+  const assignedQuestions: QuestionRecord[] = [];
+  const hiddenTopicKeys = new Set<string>();
+  let excludedCount = 0;
+
+  for (const q of assignedCandidates) {
+    const key = topicKey(q.unit, q.topic);
+    if (filterToCovered && !coveredTopicKeys.has(key)) {
+      hiddenTopicKeys.add(key);
+      excludedCount += 1;
     } else {
       assignedQuestions.push(q);
     }
   }
+  const hiddenTopicCount = hiddenTopicKeys.size;
 
   // Group assigned questions by topicKey
   const byTopic = new Map<
@@ -195,6 +212,7 @@ export function computeTopicRankings(params: {
     topics,
     unassignedQuestions,
     excludedCount,
+    hiddenTopicCount,
     fallbackNotice,
   };
 }

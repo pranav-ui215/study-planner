@@ -1,7 +1,8 @@
 "use client";
 
 import { AlertTriangle, CheckCircle2, Eye, Pencil, Plus, Trash2 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { buildPaperKey, formatDisplayQuestionNumber } from "@/lib/chip-format";
 import type { PaperItem, QuestionRecord, Syllabus } from "@/lib/schemas";
 
 interface QuestionsEditorProps {
@@ -9,6 +10,7 @@ interface QuestionsEditorProps {
   papers: PaperItem[];
   syllabus: Syllabus | null;
   highlightedQuestionId: string | null;
+  openEditSignal?: { questionId: string; nonce: number } | null;
   onUpdateQuestion: (id: string, patch: Partial<QuestionRecord>) => void;
   onDeleteQuestion: (id: string) => void;
   onAddManualQuestion: () => string | null;
@@ -20,6 +22,7 @@ export function QuestionsEditor({
   papers,
   syllabus,
   highlightedQuestionId,
+  openEditSignal,
   onUpdateQuestion,
   onDeleteQuestion,
   onAddManualQuestion,
@@ -27,6 +30,14 @@ export function QuestionsEditor({
 }: QuestionsEditorProps) {
   const [filterUnclearOnly, setFilterUnclearOnly] = useState(false);
   const [editingIds, setEditingIds] = useState<Set<string>>(new Set());
+
+  const paperKeyById = new Map(buildPaperKey(papers).map((e) => [e.paperId, e]));
+
+  useEffect(() => {
+    if (!openEditSignal?.questionId) return;
+    setFilterUnclearOnly(false);
+    setEditingIds((prev) => new Set(prev).add(openEditSignal.questionId));
+  }, [openEditSignal]);
 
   const unclearCount = questions.filter((q) => q.status === "unclear").length;
   const visible = filterUnclearOnly ? questions.filter((q) => q.status === "unclear") : questions;
@@ -112,15 +123,19 @@ export function QuestionsEditor({
               <div className="q-top">
                 <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
                   <span className="badge badge-neutral">
-                    {q.paperLabel} · p.{q.pageNumber}
+                    {paperKeyById.get(q.paperId)?.shortName ?? q.paperLabel} · p.{q.pageNumber}
                   </span>
-                  {q.questionNumber ? <span className="badge badge-neutral">{q.questionNumber}</span> : null}
+                  {q.questionNumber ? (
+                    <span className="badge badge-neutral">
+                      {formatDisplayQuestionNumber(q.questionNumber, q.pageNumber)}
+                    </span>
+                  ) : null}
                   {q.marks !== null ? (
                     <span className="badge badge-accent">{q.marks}m</span>
                   ) : (
                     <span className="badge badge-warn">?m</span>
                   )}
-                  {q.eitherOrGroup ? <span className="badge badge-neutral">{q.eitherOrGroup} OR</span> : null}
+                  {q.eitherOrGroup ? <span className="badge badge-neutral">Either/or</span> : null}
                   {q.status === "unclear" ? (
                     <span className="badge badge-warn">
                       <AlertTriangle size={11} aria-hidden="true" /> Unclear
@@ -132,13 +147,31 @@ export function QuestionsEditor({
                   )}
                 </div>
 
-                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+                  {q.status === "unclear" && !isEditing ? (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() =>
+                        onUpdateQuestion(q.id, {
+                          status: "clear",
+                          unclearReasons: [],
+                        })
+                      }
+                    >
+                      Mark clear
+                    </button>
+                  ) : null}
                   {hasPagePreview ? (
                     <button
                       type="button"
                       className="btn btn-sm"
                       onClick={() =>
-                        onPreviewSource(q.paperId, q.pageNumber, `${q.paperLabel} — ${q.questionNumber ?? "Question"}`)
+                        onPreviewSource(
+                          q.paperId,
+                          q.pageNumber,
+                          `${paperKeyById.get(q.paperId)?.shortName ?? q.paperLabel} · ${formatDisplayQuestionNumber(q.questionNumber, q.pageNumber)}`,
+                        )
                       }
                     >
                       <Eye size={13} aria-hidden="true" /> View page
@@ -183,7 +216,7 @@ export function QuestionsEditor({
                       />
                     </label>
 
-                    <label className="field-label">
+                    <label className="field-label field-label-wide">
                       Question Text
                       <input
                         className="input"
@@ -259,7 +292,7 @@ export function QuestionsEditor({
                       </select>
                     </label>
 
-                    <label className="field-label">
+                    <label className="field-label field-label-wide">
                       Topic
                       {topicOptions.length > 0 ? (
                         <select

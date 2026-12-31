@@ -28,6 +28,13 @@ import {
 } from "@/lib/extraction-queue";
 import { runWithPageRetry } from "@/lib/extraction-retry";
 import {
+  buildSavedSessionPayload,
+  clearStudySession,
+  loadStudySession,
+  restorePapersFromMeta,
+  saveStudySession,
+} from "@/lib/local-session";
+import {
   buildPreviousPageHint,
   linkCrossPageOrAlternatives,
 } from "@/lib/or-grouping";
@@ -150,6 +157,10 @@ export function StudyPlannerApp() {
   const [syllabus, setSyllabus] = useState<Syllabus | null>(null);
   const [syllabusPages, setSyllabusPages] = useState<SyllabusPageItem[]>([]);
   const [coveredTopicKeys, setCoveredTopicKeys] = useState<Set<string>>(new Set());
+  const [doneTopicKeys, setDoneTopicKeys] = useState<Set<string>>(new Set());
+  const [hasHydratedSession, setHasHydratedSession] = useState(false);
+  const [restoredFromBrowser, setRestoredFromBrowser] = useState(false);
+  const [storageUnavailable, setStorageUnavailable] = useState(false);
 
   const [papers, setPapers] = useState<PaperItem[]>([]);
   const [questions, setQuestions] = useState<QuestionRecord[]>([]);
@@ -177,6 +188,7 @@ export function StudyPlannerApp() {
   const [usage, setUsage] = useState<TokenUsage>({ inputTokens: 0, outputTokens: 0, totalTokens: 0 });
 
   const [highlightedQuestionId, setHighlightedQuestionId] = useState<string | null>(null);
+  const [openEditSignal, setOpenEditSignal] = useState<{ questionId: string; nonce: number } | null>(null);
   const [preview, setPreview] = useState<{ title: string; subtitle?: string; dataUrl: string } | null>(null);
   const [inFlightSyllabusPage, setInFlightSyllabusPage] = useState<number | null>(null);
   const [inFlightPaperPage, setInFlightPaperPage] = useState<{ paperId: string; pageNumber: number } | null>(null);
@@ -246,6 +258,58 @@ export function StudyPlannerApp() {
       });
   }, []);
 
+  // Restore saved study map and progress ticks from this browser only (never uploaded images)
+  useEffect(() => {
+    const { session, unavailable } = loadStudySession();
+    if (unavailable) {
+      setStorageUnavailable(true);
+    } else if (session) {
+      const hasData =
+        Boolean(session.syllabus) ||
+        session.papers.length > 0 ||
+        session.questions.length > 0 ||
+        session.doneTopicKeys.length > 0;
+      if (hasData) {
+        setExamMode(session.examMode);
+        examModeRef.current = session.examMode;
+        manualExamModeRef.current = session.hasManualExamMode;
+        updateSyllabus(session.syllabus);
+        updatePapers(() => restorePapersFromMeta(session.papers));
+        setQuestions(session.questions);
+        setCoveredTopicKeys(new Set(session.coveredTopicKeys));
+        setDoneTopicKeys(new Set(session.doneTopicKeys));
+        setRestoredFromBrowser(true);
+      }
+    }
+    setHasHydratedSession(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Persist study map & progress ticks to this browser only (skipping sample mode and empty sessions)
+  useEffect(() => {
+    if (!hasHydratedSession || isSampleMode) return;
+    const hasData =
+      Boolean(syllabus) ||
+      papers.length > 0 ||
+      questions.length > 0 ||
+      doneTopicKeys.size > 0;
+    if (!hasData) return;
+
+    const payload = buildSavedSessionPayload({
+      examMode,
+      hasManualExamMode: manualExamModeRef.current,
+      syllabus,
+      papers,
+      questions,
+      coveredTopicKeys,
+      doneTopicKeys,
+    });
+    const res = saveStudySession(payload);
+    if (res.unavailable) {
+      setStorageUnavailable(true);
+    }
+  }, [hasHydratedSession, isSampleMode, examMode, syllabus, papers, questions, coveredTopicKeys, doneTopicKeys]);
+
   useEffect(() => {
     if (!pendingUpload) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -259,7 +323,6 @@ export function StudyPlannerApp() {
   const midTermPaperCount = papers.filter((p) => p.paperType === "mid-term").length;
   const termEndPaperCount = papers.filter((p) => p.paperType === "term-end").length;
   const unclearCount = questions.filter((q) => q.status === "unclear").length;
-  const untaggedQuestions = questions.filter((q) => Boolean(q.extractedWithoutSyllabus));
   const hasReadySyllabus = Boolean(syllabus && syllabus.units.length > 0);
   const uploadsBlocked = !config.uploadsEnabled || !config.modelConfigured;
 
@@ -295,6 +358,8 @@ export function StudyPlannerApp() {
     setPendingUpload(null);
     setBusyMessage(null);
     setIsSampleMode(true);
+    setRestoredFromBrowser(false);
+    setDoneTopicKeys(new Set());
     syllabusSkippedRef.current.clear();
     paperSkippedRef.current.clear();
     updateSyllabus(sample.syllabus);
@@ -321,6 +386,8 @@ export function StudyPlannerApp() {
     lastRequestFinishedAtRef.current = null;
 
     setIsSampleMode(false);
+    setRestoredFromBrowser(false);
+    clearStudySession();
     manualExamModeRef.current = false;
     examModeRef.current = "mid-term";
     setExamMode("mid-term");
@@ -333,6 +400,7 @@ export function StudyPlannerApp() {
     updateSyllabus(null);
     updateSyllabusPages(() => []);
     setCoveredTopicKeys(new Set());
+    setDoneTopicKeys(new Set());
     updatePapers(() => []);
     setQuestions([]);
     setUsage({ inputTokens: 0, outputTokens: 0, totalTokens: 0 });
@@ -1463,6 +1531,15 @@ export function StudyPlannerApp() {
     }
   }
 
+  function handleToggleDoneTopic(key: string) {
+    setDoneTopicKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  }
+
   function handleToggleTopic(key: string) {
     setCoveredTopicKeys((prev) => {
       const next = new Set(prev);
@@ -1487,9 +1564,12 @@ export function StudyPlannerApp() {
     });
   }
 
-  function handleJumpToQuestion(questionId: string) {
+  function handleJumpToQuestion(questionId: string, options?: { openEdit?: boolean }) {
     setActiveTab("questions");
     setHighlightedQuestionId(questionId);
+    if (options?.openEdit) {
+      setOpenEditSignal((prev) => ({ questionId, nonce: (prev?.nonce ?? 0) + 1 }));
+    }
     window.setTimeout(() => {
       document.getElementById(`question-${questionId}`)?.scrollIntoView({ behavior: "smooth", block: "center" });
     }, 60);
@@ -1532,6 +1612,13 @@ export function StudyPlannerApp() {
       next.add(newKey);
       return next;
     });
+    setDoneTopicKeys((prev) => {
+      if (!prev.has(oldKey)) return prev;
+      const next = new Set(prev);
+      next.delete(oldKey);
+      next.add(newKey);
+      return next;
+    });
     setQuestions((prev) =>
       prev.map((q) => (q.unit === unitNumber && q.topic === oldName ? { ...q, topic: newName } : q)),
     );
@@ -1564,6 +1651,14 @@ export function StudyPlannerApp() {
       next.delete(srcKey);
       next.delete(tgtKey);
       if (wasCovered) next.add(newKey);
+      return next;
+    });
+    setDoneTopicKeys((prev) => {
+      const wasDone = prev.has(srcKey) || prev.has(tgtKey);
+      const next = new Set(prev);
+      next.delete(srcKey);
+      next.delete(tgtKey);
+      if (wasDone) next.add(newKey);
       return next;
     });
     setQuestions((prev) =>
@@ -1645,7 +1740,7 @@ export function StudyPlannerApp() {
 
   return (
     <div className="app-shell">
-      <header className="header">
+      <header className="header no-print">
         <div className="brand">
           <BookOpen size={22} className="brand-icon" aria-hidden="true" />
           <h1>Study Planner</h1>
@@ -1687,7 +1782,12 @@ export function StudyPlannerApp() {
           <ThemeToggle />
 
           {hasAnyData ? (
-            <button type="button" className="btn btn-sm" onClick={handleReset}>
+            <button
+              type="button"
+              className="btn btn-sm"
+              title="Clear session and delete browser-saved study map"
+              onClick={handleReset}
+            >
               Clear session
             </button>
           ) : null}
@@ -1695,7 +1795,7 @@ export function StudyPlannerApp() {
       </header>
 
       {!hasAnyData ? (
-        <section className="hero" aria-label="Introduction">
+        <section className="hero no-print" aria-label="Introduction">
           <h2>Know what to study first</h2>
           <p className="hero-sub">
             Turn your syllabus and past papers into a ranked study map ordered by paper frequency and marks — with every topic linked back to the exact exam question.
@@ -1758,7 +1858,7 @@ export function StudyPlannerApp() {
         </section>
       ) : null}
 
-      <nav className="stepper" aria-label="Study Planner steps">
+      <nav className="stepper no-print" aria-label="Study Planner steps">
         <button
           type="button"
           className={`step-btn step-1 ${step1Done ? "done" : syllabusPages.length > 0 ? "active" : ""}`}
@@ -1846,6 +1946,40 @@ export function StudyPlannerApp() {
           <div>
             <strong>AI model not connected yet.</strong> Click <strong>Try sample</strong> to test the full workflow locally with zero API calls.
           </div>
+        </div>
+      ) : null}
+
+      {restoredFromBrowser ? (
+        <div className="banner banner-info" role="status">
+          <Info size={16} style={{ flexShrink: 0, marginTop: 2 }} aria-hidden="true" />
+          <div style={{ flex: 1 }}>
+            <strong>Restored from this browser.</strong> Your study map and progress ticks were loaded locally. Uploaded files and page images are never saved — re-upload if you want to view scans.
+          </div>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            onClick={() => setRestoredFromBrowser(false)}
+            aria-label="Dismiss restored session notice"
+          >
+            <X size={15} />
+          </button>
+        </div>
+      ) : null}
+
+      {storageUnavailable && !isSampleMode ? (
+        <div className="banner banner-info" role="status">
+          <Info size={16} style={{ flexShrink: 0, marginTop: 2 }} aria-hidden="true" />
+          <div style={{ flex: 1 }}>
+            Browser storage is unavailable in this window (for example private browsing). Your study map works normally now, but progress ticks won&apos;t persist after refresh.
+          </div>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            onClick={() => setStorageUnavailable(false)}
+            aria-label="Dismiss storage notice"
+          >
+            <X size={15} />
+          </button>
         </div>
       ) : null}
 
@@ -1949,7 +2083,7 @@ export function StudyPlannerApp() {
         </div>
       ) : null}
 
-      <div className="grid-2">
+      <div className="grid-2 no-print">
         {/* Step 1: Syllabus Card */}
         <section className="card" ref={syllabusRef}>
           <div className="card-header">
@@ -2229,7 +2363,7 @@ export function StudyPlannerApp() {
 
       {/* Uploaded Papers List (Thumbnails collapsed by default) */}
       {papers.length > 0 ? (
-        <section className="card">
+        <section className="card no-print">
           <div className="card-header">
             <h2>Uploaded papers ({papers.length})</h2>
             <span className="muted-note">
@@ -2431,14 +2565,14 @@ export function StudyPlannerApp() {
       ) : null}
 
       {/* Step 3: Study Map */}
-      <section className="card" ref={resultsRef}>
-        <div className="card-header" style={{ marginBottom: 8 }}>
+      <section className="card study-map-card" ref={resultsRef}>
+        <div className="card-header no-print" style={{ marginBottom: 8 }}>
           <h2>
             <span className="step-badge step-badge-3">3</span>
             Study map
           </h2>
         </div>
-        <p className="study-map-summary" role="status" aria-live="polite">
+        <p className="study-map-summary no-print" role="status" aria-live="polite">
           {formatStudyMapSummary({
             examMode,
             sourceMode: rankingResult.sourceMode,
@@ -2448,54 +2582,7 @@ export function StudyPlannerApp() {
           })}
         </p>
 
-        {untaggedQuestions.length > 0 ? (
-          <div className="banner banner-warn" role="status" style={{ marginBottom: 14 }}>
-            <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: 2 }} aria-hidden="true" />
-            <div style={{ flex: 1 }}>
-              {hasReadySyllabus ? (
-                <>
-                  <strong>
-                    {untaggedQuestions.length}{" "}
-                    {untaggedQuestions.length === 1 ? "question was" : "questions were"} extracted without a syllabus.
-                  </strong>{" "}
-                  Your syllabus is ready — tag {untaggedQuestions.length === 1 ? "it" : "them"} with units and topics now (text only, no re-upload needed).
-                  <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 8 }}>
-                    <button
-                      type="button"
-                      className="btn btn-primary btn-sm"
-                      disabled={uploadsBlocked || Boolean(extractingKind)}
-                      onClick={() => handleTagUntaggedQuestions()}
-                    >
-                      Tag {untaggedQuestions.length}{" "}
-                      {untaggedQuestions.length === 1 ? "question" : "questions"}
-                    </button>
-                  </div>
-                </>
-              ) : (
-                <>
-                  <strong>
-                    {untaggedQuestions.length}{" "}
-                    {untaggedQuestions.length === 1 ? "question was" : "questions were"} extracted without a syllabus.
-                  </strong>{" "}
-                  Unit and topic tags are missing. Upload and extract your syllabus in Step 1 to tag them.
-                  <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 8 }}>
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      onClick={() =>
-                        syllabusRef.current?.scrollIntoView({ behavior: "smooth", block: "start" })
-                      }
-                    >
-                      Go to Syllabus
-                    </button>
-                  </div>
-                </>
-              )}
-            </div>
-          </div>
-        ) : null}
-
-        <div className="tabs" role="tablist" aria-label="Study map views">
+        <div className="tabs no-print" role="tablist" aria-label="Study map views">
           <button
             type="button"
             role="tab"
@@ -2529,6 +2616,7 @@ export function StudyPlannerApp() {
         {activeTab === "rankings" ? (
           <TopicsRanking
             result={rankingResult}
+            papers={papers}
             examMode={examMode}
             sortBy={sortBy}
             includeMidTermInTermEnd={includeMidTermInTermEnd}
@@ -2541,9 +2629,19 @@ export function StudyPlannerApp() {
             }}
             hasReadySyllabus={hasReadySyllabus}
             taggingDisabled={uploadsBlocked || Boolean(extractingKind)}
+            doneTopicKeys={doneTopicKeys}
+            midTermPaperCount={midTermPaperCount}
+            termEndPaperCount={termEndPaperCount}
+            onToggleDoneTopic={handleToggleDoneTopic}
             onChangeSortBy={setSortBy}
             onToggleIncludeMidTermInTermEnd={setIncludeMidTermInTermEnd}
             onJumpToQuestion={handleJumpToQuestion}
+            onRenamePaper={(paperId, nextLabel) => handleUpdatePaperMeta(paperId, { label: nextLabel })}
+            onPreviewSource={handlePreviewSource}
+            onGoToSyllabus={() =>
+              syllabusRef.current?.scrollIntoView({ behavior: "smooth", block: "start" })
+            }
+            onOpenSyllabusTab={() => setActiveTab("syllabus")}
             onAssignUnassignedTopics={(qs) => void handleTagUntaggedQuestions(qs)}
           />
         ) : activeTab === "questions" ? (
@@ -2552,6 +2650,7 @@ export function StudyPlannerApp() {
             papers={papers}
             syllabus={syllabus}
             highlightedQuestionId={highlightedQuestionId}
+            openEditSignal={openEditSignal}
             onUpdateQuestion={(id, patch) =>
               setQuestions((prev) =>
                 prev.map((q) => {
@@ -2586,13 +2685,11 @@ export function StudyPlannerApp() {
         )}
       </section>
 
-      {/* Token & Cost Details (collapsed by default) */}
-      <details className="session-details">
+      {/* Token & Cost Details (collapsed by default; counts hidden until opened) */}
+      <details className="session-details no-print">
         <summary>
-          <span>Session details &amp; token usage</span>
-          <span className="muted-note">
-            {usage.totalTokens.toLocaleString()} tokens · {formatUsd(estimateCostUsd(usage, config.provider), config.provider)}
-          </span>
+          <span>Session details</span>
+          <ChevronDown size={15} className="session-details-chevron" aria-hidden="true" />
         </summary>
         <div className="session-details-body">
           <span>
@@ -2613,8 +2710,8 @@ export function StudyPlannerApp() {
         </div>
       </details>
 
-      <div className="footer-note">
-        No database, login, or file storage. Uploaded files stay in browser memory during extraction and are never stored by this app.
+      <div className="footer-note no-print">
+        No database or login. Your study map and progress ticks are saved in this browser only — uploaded files and page images are never stored by this app. Click <strong>Clear session</strong> to delete saved data.
       </div>
 
       {pendingUpload
