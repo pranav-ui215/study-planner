@@ -1,0 +1,358 @@
+import {
+  BedrockRuntimeClient,
+  ConverseCommand,
+  type Tool,
+} from "@aws-sdk/client-bedrock-runtime";
+import {
+  MAX_EITHER_OR_LENGTH,
+  MAX_QUESTION_NUMBER_LENGTH,
+  MAX_QUESTION_TEXT_LENGTH,
+  MAX_REASON_LENGTH,
+  MAX_SUBJECT_TITLE_LENGTH,
+  MAX_TOPIC_LENGTH,
+  MAX_UNIT_TITLE_LENGTH,
+  ModelOutputParseError,
+  normalizePaperPageOutput,
+  normalizeSyllabusOutput,
+} from "./model-normalize";
+import type { Syllabus, TokenUsage } from "./schemas";
+import type { ImageFormat } from "./security";
+
+let _client: BedrockRuntimeClient | undefined;
+
+function getBedrockRegion(): string {
+  return process.env.BEDROCK_REGION || process.env.AWS_REGION || "ap-south-1";
+}
+
+export function getConfiguredModelId(): string | null {
+  const id = (process.env.BEDROCK_MODEL_ID ?? process.env.AI_MODEL_ID ?? "").trim();
+  return id || null;
+}
+
+function getClient(): BedrockRuntimeClient {
+  if (!_client) {
+    _client = new BedrockRuntimeClient({
+      region: getBedrockRegion(),
+      maxAttempts: 5,
+      retryMode: "adaptive",
+    });
+  }
+  return _client;
+}
+
+function extractUsage(usage: { inputTokens?: number; outputTokens?: number; totalTokens?: number } | undefined): TokenUsage {
+  const inputTokens = usage?.inputTokens ?? 0;
+  const outputTokens = usage?.outputTokens ?? 0;
+  const totalTokens = usage?.totalTokens ?? inputTokens + outputTokens;
+  return { inputTokens, outputTokens, totalTokens };
+}
+
+function getToolInput(response: {
+  output?: { message?: { content?: Array<{ toolUse?: { name?: string; input?: unknown }; text?: string }> } };
+}, expectedToolName: string): unknown {
+  const blocks = response.output?.message?.content ?? [];
+  const toolBlock = blocks.find((b) => b.toolUse?.name === expectedToolName)?.toolUse;
+  if (toolBlock && toolBlock.input !== undefined) {
+    return toolBlock.input;
+  }
+
+  // Fallback only if model returned a single valid JSON object as text
+  const textBlock = blocks.find((b) => typeof b.text === "string")?.text?.trim();
+  if (textBlock) {
+    const cleaned = textBlock
+      .replace(/^```json\s*/i, "")
+      .replace(/^```\s*/i, "")
+      .replace(/\s*```$/, "")
+      .trim();
+    return JSON.parse(cleaned);
+  }
+
+  throw new ModelOutputParseError(
+    `Could not read structured output for this page. Please retry or check image clarity/rotation.`,
+  );
+}
+
+const SYLLABUS_TOOL_NAME = "record_syllabus_page";
+
+const SYLLABUS_TOOL: Tool = {
+  toolSpec: {
+    name: SYLLABUS_TOOL_NAME,
+    description:
+      "Record the units and topics visibly printed on this syllabus page. Never invent or guess unreadable items.",
+    inputSchema: {
+      json: {
+        type: "object",
+        properties: {
+          subjectTitle: { type: ["string", "null"], maxLength: MAX_SUBJECT_TITLE_LENGTH },
+          units: {
+            type: "array",
+            maxItems: 30,
+            items: {
+              type: "object",
+              properties: {
+                unitNumber: { type: "integer", minimum: 1, maximum: 30 },
+                title: { type: "string", maxLength: MAX_UNIT_TITLE_LENGTH },
+                topics: {
+                  type: "array",
+                  maxItems: 60,
+                  items: {
+                    type: "object",
+                    properties: {
+                      name: {
+                        type: "string",
+                        maxLength: MAX_TOPIC_LENGTH,
+                        description:
+                          "Short, specific topic name under 80 characters (split syllabus paragraphs into separate topics).",
+                      },
+                      unclear: { type: "boolean" },
+                      unclearReason: { type: ["string", "null"], maxLength: MAX_REASON_LENGTH },
+                    },
+                    required: ["name"],
+                  },
+                },
+              },
+              required: ["unitNumber", "title", "topics"],
+            },
+          },
+          unclearItems: {
+            type: "array",
+            maxItems: 50,
+            items: { type: "string", maxLength: MAX_REASON_LENGTH },
+          },
+        },
+        required: ["units"],
+      },
+    },
+  },
+};
+
+export async function extractSyllabusFromImage(params: {
+  imageBytes: Uint8Array;
+  format: ImageFormat;
+  pageNumber: number;
+  totalPages: number;
+  existingUnitsSummary?: string;
+}) {
+  const modelId = getConfiguredModelId();
+  if (!modelId) {
+    throw new Error("Bedrock model is not configured (BEDROCK_MODEL_ID / AI_MODEL_ID missing).");
+  }
+
+  const contextNote = params.existingUnitsSummary
+    ? `Already extracted units from earlier pages:\n${params.existingUnitsSummary}\nOnly add units/topics visible on THIS page (use the same unitNumber if continuing a unit).`
+    : "No earlier pages yet.";
+
+  const response = await getClient().send(
+    new ConverseCommand({
+      modelId,
+      system: [
+        {
+          text: [
+            "You extract university exam syllabus structure from page images.",
+            "STRICT RULES:",
+            "- Extract ONLY theory syllabus units, titles, and topics visibly written on the page.",
+            "- If this page contains ONLY lab experiments, practical lists, textbooks, reference books, course outcomes, assessment/grading rubrics, or administrative details (no theory syllabus units/topics), return an empty units array.",
+            "- Ignore lab/textbook/reference/assessment sections even if they share a page with theory units.",
+            "- Split syllabus paragraphs, table cells, or comma/semicolon-separated sentences into separate short, specific topics (for example: 'ER model', 'weak entity sets', 'normalization').",
+            "- Each topic name MUST be under 80 characters. NEVER put an entire unit paragraph into one topic name.",
+            "- Unit titles must be concise (under 120 characters).",
+            "- If a unit continues from an earlier page without repeating its header, use the matching unitNumber from the context provided.",
+            "- NEVER guess or invent missing text, unit numbers, or topics.",
+            "- If any line or word is blurry, cut off, or ambiguous, mark unclear: true with a brief unclearReason and also list it in unclearItems.",
+            "- Return results using the record_syllabus_page tool.",
+          ].join("\n"),
+        },
+      ],
+      messages: [
+        {
+          role: "user",
+          content: [
+            {
+              image: {
+                format: params.format,
+                source: { bytes: params.imageBytes },
+              },
+            },
+            {
+              text: `Syllabus page ${params.pageNumber} of ${params.totalPages}.\n${contextNote}\nExtract all syllabus units and topics shown on this page.`,
+            },
+          ],
+        },
+      ],
+      inferenceConfig: {
+        maxTokens: 8192,
+        temperature: 0,
+      },
+      toolConfig: {
+        tools: [SYLLABUS_TOOL],
+        toolChoice: { tool: { name: SYLLABUS_TOOL_NAME } },
+      },
+    }),
+  );
+
+  if (response.stopReason === "max_tokens") {
+    throw new ModelOutputParseError(
+      `Syllabus page ${params.pageNumber} output was cut off (MAX_TOKENS). You can skip this page and continue, or retry with a cropped/split page.`,
+    );
+  }
+
+  const raw = getToolInput(response, SYLLABUS_TOOL_NAME);
+  const data = normalizeSyllabusOutput(raw);
+
+  return {
+    data,
+    usage: extractUsage(response.usage),
+    stopReason: response.stopReason ?? null,
+    modelId,
+  };
+}
+
+const PAPER_TOOL_NAME = "record_paper_questions";
+
+const PAPER_TOOL: Tool = {
+  toolSpec: {
+    name: PAPER_TOOL_NAME,
+    description:
+      "Record every exam question visibly printed on this past-paper page with marks, either/or pairing, unit, and topic. Never guess unreadable or uncertain fields.",
+    inputSchema: {
+      json: {
+        type: "object",
+        properties: {
+          questions: {
+            type: "array",
+            maxItems: 40,
+            items: {
+              type: "object",
+              properties: {
+                questionNumber: { type: ["string", "null"], maxLength: MAX_QUESTION_NUMBER_LENGTH },
+                text: { type: "string", maxLength: MAX_QUESTION_TEXT_LENGTH },
+                marks: { type: ["number", "null"], minimum: 0, maximum: 200 },
+                eitherOrGroup: { type: ["string", "null"], maxLength: MAX_EITHER_OR_LENGTH },
+                unit: { type: ["integer", "null"], minimum: 1, maximum: 30 },
+                topic: {
+                  type: ["string", "null"],
+                  maxLength: MAX_TOPIC_LENGTH,
+                  description: "Short syllabus topic name under 80 characters (null if ambiguous).",
+                },
+                status: { type: "string", enum: ["clear", "unclear"] },
+                unclearReasons: {
+                  type: "array",
+                  maxItems: 10,
+                  items: { type: "string", maxLength: MAX_REASON_LENGTH },
+                },
+              },
+              required: ["text", "status"],
+            },
+          },
+          pageWarnings: {
+            type: "array",
+            maxItems: 20,
+            items: { type: "string", maxLength: MAX_REASON_LENGTH },
+          },
+        },
+        required: ["questions"],
+      },
+    },
+  },
+};
+
+export function formatSyllabusCompact(syllabus: Syllabus): string {
+  return syllabus.units
+    .map(
+      (u) =>
+        `Unit ${u.unitNumber} (${u.title}): ${u.topics.map((t) => t.name).join("; ")}`,
+    )
+    .join("\n")
+    .slice(0, 6000);
+}
+
+export async function extractPaperPageFromImage(params: {
+  imageBytes: Uint8Array;
+  format: ImageFormat;
+  paperLabel: string;
+  paperType: "mid-term" | "term-end";
+  pageNumber: number;
+  totalPages: number;
+  syllabus: Syllabus;
+  previousQuestionHint?: string;
+}) {
+  const modelId = getConfiguredModelId();
+  if (!modelId) {
+    throw new Error("Bedrock model is not configured (BEDROCK_MODEL_ID / AI_MODEL_ID missing).");
+  }
+
+  const syllabusText = formatSyllabusCompact(params.syllabus);
+  const prevNote = params.previousQuestionHint
+    ? `Trailing question seen on the previous page (for cross-page OR/continuation context only): ${params.previousQuestionHint}`
+    : "This is the first page (or no previous page context).";
+
+  const response = await getClient().send(
+    new ConverseCommand({
+      modelId,
+      system: [
+        {
+          text: [
+            "You extract exam questions from a single photo or scanned page of a university past paper.",
+            "STRICT ANTI-GUESSING RULES:",
+            "- Extract ONLY questions visibly printed on this page.",
+            "- NEVER guess marks, question numbers, either/or pairings, unit numbers, or topics.",
+            "- If marks are cropped, blurry, handwritten ambiguously, or missing, set marks: null, status: 'unclear', and add a reason to unclearReasons.",
+            "- If two questions are joined by 'OR' (or choices like 1(a) OR 1(b)), give BOTH the exact same eitherOrGroup label (for example 'Q1' or 'Q3'). Otherwise set eitherOrGroup: null.",
+            "- If a question appears to continue from the previous page or be cut off at the bottom (or an OR pair spans a page break), set status: 'unclear' and explain in unclearReasons.",
+            "- Map unit and topic ONLY to the exact provided syllabus unit number and short topic name (under 80 characters) when clearly matched. If ambiguous or outside the syllabus, set unit and/or topic to null, status: 'unclear', and explain in unclearReasons.",
+            "- Keep questionNumber and eitherOrGroup short (under 40 characters).",
+            "- Return results using the record_paper_questions tool.",
+          ].join("\n"),
+        },
+      ],
+      messages: [
+        {
+          role: "user",
+          content: [
+            {
+              image: {
+                format: params.format,
+                source: { bytes: params.imageBytes },
+              },
+            },
+            {
+              text: [
+                `Paper: ${params.paperLabel} (${params.paperType}) — page ${params.pageNumber} of ${params.totalPages}.`,
+                prevNote,
+                "",
+                "Syllabus units and topics (match ONLY exact topic names when confident):",
+                syllabusText || "(No syllabus topics provided — set unit and topic to null and mark status unclear.)",
+                "",
+                "Extract all questions visible on this page.",
+              ].join("\n"),
+            },
+          ],
+        },
+      ],
+      inferenceConfig: {
+        maxTokens: 8192,
+        temperature: 0,
+      },
+      toolConfig: {
+        tools: [PAPER_TOOL],
+        toolChoice: { tool: { name: PAPER_TOOL_NAME } },
+      },
+    }),
+  );
+
+  if (response.stopReason === "max_tokens") {
+    throw new ModelOutputParseError(
+      `Page ${params.pageNumber} output was cut off (MAX_TOKENS). You can skip this page and continue, or retry with a clearer/cropped photo.`,
+    );
+  }
+
+  const raw = getToolInput(response, PAPER_TOOL_NAME);
+  const data = normalizePaperPageOutput(raw);
+
+  return {
+    data,
+    usage: extractUsage(response.usage),
+    stopReason: response.stopReason ?? null,
+    modelId,
+  };
+}

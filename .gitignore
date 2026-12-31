@@ -26,6 +26,10 @@ yarn-error.log*
 # Documents
 *.pdf
 
+# Local upload / sample directories (never commit uploaded files)
+/uploads/
+/sample-papers/
+
 # TypeScript
 *.tsbuildinfo
 next-env.d.ts

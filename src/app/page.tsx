@@ -1,3 +1,5 @@
+import { StudyPlannerApp } from "@/components/StudyPlannerApp";
+
 export default function HomePage() {
-  return <main />;
+  return <StudyPlannerApp />;
 }
