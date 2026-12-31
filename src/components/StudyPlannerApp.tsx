@@ -3,6 +3,10 @@
 import {
   AlertTriangle,
   BookOpen,
+  ChevronDown,
+  ChevronRight,
+  Clock,
+  FileText,
   FileUp,
   Info,
   Loader2,
@@ -15,16 +19,33 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { addUsage, estimateCostUsd, formatUsd } from "@/lib/cost";
+import {
+  type QueuedBlockedReason,
+  type SyllabusExitKind,
+  computePacingDelayMs,
+  formatQueuedBlockedMessage,
+  resolvePostSyllabusAction,
+} from "@/lib/extraction-queue";
 import { runWithPageRetry } from "@/lib/extraction-retry";
+import {
+  buildPreviousPageHint,
+  linkCrossPageOrAlternatives,
+} from "@/lib/or-grouping";
 import {
   dataUrlToBlob,
   renderPdfToJpegs,
   resizeImageFileToJpeg,
   rotateImageDataUrl,
 } from "@/lib/pdf-client";
-import { computeTopicRankings } from "@/lib/ranking";
+import {
+  computeTopicRankings,
+  formatStudyMapSummary,
+  resolveAutoExamMode,
+} from "@/lib/ranking";
 import {
   type SkippedFile,
+  detectPaperTypeFromFilename,
+  detectPaperTypeFromFilenames,
   partitionSelectedFiles,
   planPaperBatches,
 } from "@/lib/paper-upload";
@@ -135,6 +156,12 @@ export function StudyPlannerApp() {
   const [isSampleMode, setIsSampleMode] = useState(false);
 
   const [busyMessage, setBusyMessage] = useState<string | null>(null);
+  const [extractingKind, setExtractingKind] = useState<"syllabus" | "papers" | "tagging" | null>(null);
+  const [preparingSyllabus, setPreparingSyllabus] = useState(false);
+  const [preparingPapers, setPreparingPapers] = useState(false);
+  const [papersQueued, setPapersQueued] = useState(false);
+  const [queuedBlockedReason, setQueuedBlockedReason] = useState<QueuedBlockedReason>(null);
+  const [queuedBlockedFailedCount, setQueuedBlockedFailedCount] = useState(0);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [quotaBanner, setQuotaBanner] = useState<string | null>(null);
   const [skippedFiles, setSkippedFiles] = useState<SkippedFile[]>([]);
@@ -142,6 +169,10 @@ export function StudyPlannerApp() {
     pdfs: File[];
     images: File[];
     initialSkipped: SkippedFile[];
+    imageGrouping: "combined" | "separate";
+    pdfTypes: Array<PaperType | null>;
+    imageTypes: Array<PaperType | null>;
+    combinedImageType: PaperType | null;
   } | null>(null);
   const [usage, setUsage] = useState<TokenUsage>({ inputTokens: 0, outputTokens: 0, totalTokens: 0 });
 
@@ -149,8 +180,21 @@ export function StudyPlannerApp() {
   const [preview, setPreview] = useState<{ title: string; subtitle?: string; dataUrl: string } | null>(null);
   const [inFlightSyllabusPage, setInFlightSyllabusPage] = useState<number | null>(null);
   const [inFlightPaperPage, setInFlightPaperPage] = useState<{ paperId: string; pageNumber: number } | null>(null);
+  const [showSyllabusThumbs, setShowSyllabusThumbs] = useState(false);
+  const [expandedPaperThumbs, setExpandedPaperThumbs] = useState<Set<string>>(new Set());
 
   const abortRef = useRef<AbortController | null>(null);
+  const manualExamModeRef = useRef(false);
+  const examModeRef = useRef<ExamMode>("mid-term");
+  const extractingKindRef = useRef<"syllabus" | "papers" | "tagging" | null>(null);
+  const papersQueuedRef = useRef(false);
+  const lastRequestFinishedAtRef = useRef<number | null>(null);
+  const activeRunIdRef = useRef(0);
+  const syllabusDataRef = useRef<Syllabus | null>(null);
+  const syllabusPagesRef = useRef<SyllabusPageItem[]>([]);
+  const papersDataRef = useRef<PaperItem[]>([]);
+  const syllabusRef = useRef<HTMLElement | null>(null);
+  const papersRef = useRef<HTMLElement | null>(null);
   const resultsRef = useRef<HTMLElement | null>(null);
   const syllabusSkippedRef = useRef<Set<number>>(new Set());
   const paperSkippedRef = useRef<Set<string>>(new Set());
@@ -158,6 +202,40 @@ export function StudyPlannerApp() {
   const paperInputRef = useRef<HTMLInputElement | null>(null);
 
   const paperPageKey = (paperId: string, pageNumber: number) => `${paperId}::${pageNumber}`;
+
+  function updateSyllabus(next: Syllabus | null | ((prev: Syllabus | null) => Syllabus | null)) {
+    const resolved = typeof next === "function" ? next(syllabusDataRef.current) : next;
+    syllabusDataRef.current = resolved;
+    setSyllabus(resolved);
+  }
+
+  function updateSyllabusPages(updater: (prev: SyllabusPageItem[]) => SyllabusPageItem[]) {
+    const resolved = updater(syllabusPagesRef.current);
+    syllabusPagesRef.current = resolved;
+    setSyllabusPages(resolved);
+  }
+
+  function updatePapers(updater: (prev: PaperItem[]) => PaperItem[]) {
+    const resolved = updater(papersDataRef.current);
+    papersDataRef.current = resolved;
+    setPapers(resolved);
+  }
+
+  function countPendingPaperPages(list: PaperItem[]): number {
+    return list.reduce(
+      (sum, p) =>
+        sum +
+        p.pages.filter((pg) => !pg.extracted && !paperSkippedRef.current.has(paperPageKey(p.id, pg.pageNumber))).length,
+      0,
+    );
+  }
+
+  function clearQueueState() {
+    papersQueuedRef.current = false;
+    setPapersQueued(false);
+    setQueuedBlockedReason(null);
+    setQueuedBlockedFailedCount(0);
+  }
 
   useEffect(() => {
     fetch("/api/config")
@@ -168,8 +246,21 @@ export function StudyPlannerApp() {
       });
   }, []);
 
+  useEffect(() => {
+    if (!pendingUpload) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setPendingUpload(null);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [pendingUpload]);
+
   const totalPaperPages = papers.reduce((sum, p) => sum + p.pages.length, 0);
+  const midTermPaperCount = papers.filter((p) => p.paperType === "mid-term").length;
+  const termEndPaperCount = papers.filter((p) => p.paperType === "term-end").length;
   const unclearCount = questions.filter((q) => q.status === "unclear").length;
+  const untaggedQuestions = questions.filter((q) => Boolean(q.extractedWithoutSyllabus));
+  const hasReadySyllabus = Boolean(syllabus && syllabus.units.length > 0);
   const uploadsBlocked = !config.uploadsEnabled || !config.modelConfigured;
 
   const rankingResult = useMemo(
@@ -187,6 +278,16 @@ export function StudyPlannerApp() {
   );
 
   function handleLoadSample() {
+    activeRunIdRef.current += 1;
+    abortRef.current?.abort();
+    abortRef.current = null;
+    extractingKindRef.current = null;
+    setExtractingKind(null);
+    setPreparingSyllabus(false);
+    setPreparingPapers(false);
+    clearQueueState();
+    lastRequestFinishedAtRef.current = null;
+
     const sample = createSampleBundle();
     setErrorBanner(null);
     setQuotaBanner(null);
@@ -196,10 +297,10 @@ export function StudyPlannerApp() {
     setIsSampleMode(true);
     syllabusSkippedRef.current.clear();
     paperSkippedRef.current.clear();
-    setSyllabus(sample.syllabus);
-    setSyllabusPages([]);
+    updateSyllabus(sample.syllabus);
+    updateSyllabusPages(() => []);
     setCoveredTopicKeys(defaultCoveredKeys(sample.syllabus));
-    setPapers(sample.papers);
+    updatePapers(() => sample.papers);
     setQuestions(sample.questions);
     setUsage({ inputTokens: 0, outputTokens: 0, totalTokens: 0 });
     setActiveTab("rankings");
@@ -209,16 +310,30 @@ export function StudyPlannerApp() {
   }
 
   function handleReset() {
+    activeRunIdRef.current += 1;
     abortRef.current?.abort();
+    abortRef.current = null;
+    extractingKindRef.current = null;
+    setExtractingKind(null);
+    setPreparingSyllabus(false);
+    setPreparingPapers(false);
+    clearQueueState();
+    lastRequestFinishedAtRef.current = null;
+
     setIsSampleMode(false);
+    manualExamModeRef.current = false;
+    examModeRef.current = "mid-term";
+    setExamMode("mid-term");
     syllabusSkippedRef.current.clear();
     paperSkippedRef.current.clear();
     setInFlightSyllabusPage(null);
     setInFlightPaperPage(null);
-    setSyllabus(null);
-    setSyllabusPages([]);
+    setShowSyllabusThumbs(false);
+    setExpandedPaperThumbs(new Set());
+    updateSyllabus(null);
+    updateSyllabusPages(() => []);
     setCoveredTopicKeys(new Set());
-    setPapers([]);
+    updatePapers(() => []);
     setQuestions([]);
     setUsage({ inputTokens: 0, outputTokens: 0, totalTokens: 0 });
     setErrorBanner(null);
@@ -241,26 +356,28 @@ export function StudyPlannerApp() {
     }
 
     try {
-      setBusyMessage("Rendering syllabus PDF pages in browser...");
+      setPreparingSyllabus(true);
       const rendered = await renderPdfToJpegs(file, UPLOAD_LIMITS.syllabusMaxPages);
       setIsSampleMode(false);
       syllabusSkippedRef.current.clear();
-      setSyllabusPages(
+      setQueuedBlockedReason(null);
+      setQueuedBlockedFailedCount(0);
+      updateSyllabusPages(() =>
         rendered.map((p) => ({ ...p, rotation: 0, extracted: false, error: null })),
       );
-      setBusyMessage(null);
+      setPreparingSyllabus(false);
     } catch (err) {
-      setBusyMessage(null);
+      setPreparingSyllabus(false);
       setErrorBanner(err instanceof Error ? err.message : "Could not read syllabus PDF.");
     }
   }
 
   async function handleRotateSyllabusPage(pageNumber: number, delta: 90 | -90) {
     try {
-      const target = syllabusPages.find((p) => p.pageNumber === pageNumber);
+      const target = syllabusPagesRef.current.find((p) => p.pageNumber === pageNumber);
       if (!target) return;
       const rotated = await rotateImageDataUrl(target.dataUrl, delta);
-      setSyllabusPages((prev) =>
+      updateSyllabusPages((prev) =>
         prev.map((p) =>
           p.pageNumber === pageNumber
             ? { ...p, dataUrl: rotated, rotation: (p.rotation + delta + 360) % 360 }
@@ -278,6 +395,7 @@ export function StudyPlannerApp() {
     signal: AbortSignal,
     shouldCancelWait?: () => boolean,
   ) {
+    if (ms <= 0) return;
     const end = Date.now() + ms;
     while (Date.now() < end) {
       if (signal.aborted) {
@@ -289,7 +407,7 @@ export function StudyPlannerApp() {
         return;
       }
       const remainingSec = Math.ceil((end - Date.now()) / 1000);
-      setBusyMessage(`Pacing free-tier rate limit: waiting ${remainingSec}s before ${nextLabel}...`);
+      setBusyMessage(`Pacing rate limit: waiting ${remainingSec}s before ${nextLabel}...`);
       const step = Math.min(300, end - Date.now());
       await new Promise<void>((resolve, reject) => {
         const timer = window.setTimeout(resolve, step);
@@ -304,26 +422,51 @@ export function StudyPlannerApp() {
     }
   }
 
-  async function handleExtractSyllabus(onlyFailed = false) {
-    const pendingPages = syllabusPages.filter((p) =>
-      onlyFailed ? !p.extracted && !p.skipped && Boolean(p.error) : !p.extracted && !p.skipped,
+  async function handleExtractSyllabus(
+    onlyFailed = false,
+    options?: { requeuePapers?: boolean },
+  ) {
+    if (extractingKindRef.current !== null) return;
+    const currentPages = syllabusPagesRef.current;
+    const pendingPages = currentPages.filter((p) =>
+      onlyFailed
+        ? !p.extracted && !syllabusSkippedRef.current.has(p.pageNumber) && Boolean(p.error)
+        : !p.extracted && !syllabusSkippedRef.current.has(p.pageNumber),
     );
     if (pendingPages.length === 0) return;
-    setErrorBanner(null);
-    const controller = new AbortController();
-    abortRef.current = controller;
 
-    let merged: Syllabus | null = syllabus;
+    setErrorBanner(null);
+    setQueuedBlockedReason(null);
+    setQueuedBlockedFailedCount(0);
+    if (options?.requeuePapers) {
+      papersQueuedRef.current = true;
+      setPapersQueued(true);
+    }
+
+    const controller = new AbortController();
+    const runId = ++activeRunIdRef.current;
+    abortRef.current = controller;
+    extractingKindRef.current = "syllabus";
+    setExtractingKind("syllabus");
+
+    let merged: Syllabus | null = syllabusDataRef.current;
     let done = 0;
     let failedCount = 0;
+    let exitKind: SyllabusExitKind = "completed";
+    let shouldAutoStartPapers = false;
+
     try {
       for (const page of pendingPages) {
         // Check live skip ref before waiting or sending
         if (syllabusSkippedRef.current.has(page.pageNumber)) continue;
 
-        if (done > 0 && config.recommendedDelayMs > 0) {
+        const pacingDelay = computePacingDelayMs(
+          lastRequestFinishedAtRef.current,
+          config.recommendedDelayMs,
+        );
+        if (pacingDelay > 0) {
           await waitWithCountdown(
-            config.recommendedDelayMs,
+            pacingDelay,
             `syllabus page ${page.pageNumber} (${done + 1}/${pendingPages.length})`,
             controller.signal,
             () => syllabusSkippedRef.current.has(page.pageNumber),
@@ -335,7 +478,8 @@ export function StudyPlannerApp() {
 
         done += 1;
         setBusyMessage(`Extracting syllabus page ${page.pageNumber} (${done}/${pendingPages.length})...`);
-        const blob = await dataUrlToBlob(page.dataUrl);
+        const latestPage = syllabusPagesRef.current.find((p) => p.pageNumber === page.pageNumber) ?? page;
+        const blob = await dataUrlToBlob(latestPage.dataUrl);
 
         const outcome = await runWithPageRetry<{
           skippedByUser?: boolean;
@@ -365,7 +509,7 @@ export function StudyPlannerApp() {
             const form = new FormData();
             form.append("file", new File([blob], `syllabus-p${page.pageNumber}.jpg`, { type: "image/jpeg" }));
             form.append("pageNumber", String(page.pageNumber));
-            form.append("totalPages", String(syllabusPages.length));
+            form.append("totalPages", String(syllabusPagesRef.current.length));
             if (preferFallback) form.append("preferFallback", "1");
             if (merged && merged.units.length > 0) {
               const summary = merged.units
@@ -395,22 +539,25 @@ export function StudyPlannerApp() {
               }
               return { ok: true, value: payload as { data: Syllabus; usage?: TokenUsage } };
             } finally {
+              lastRequestFinishedAtRef.current = Date.now();
               setInFlightSyllabusPage(null);
             }
           },
         });
 
         if (!outcome.ok) {
-          setSyllabusPages((prev) =>
+          updateSyllabusPages((prev) =>
             prev.map((x) =>
               x.pageNumber === page.pageNumber ? { ...x, error: outcome.error } : x,
             ),
           );
           if (outcome.isQuota) {
             setQuotaBanner(outcome.error);
+            exitKind = "quota";
             break;
           }
           failedCount += 1;
+          exitKind = "failed";
           continue;
         }
 
@@ -420,7 +567,7 @@ export function StudyPlannerApp() {
 
         const incoming = outcome.value.data;
         merged = mergeSyllabus(merged, incoming);
-        setSyllabus(merged);
+        updateSyllabus(merged);
         setCoveredTopicKeys((prev) => {
           const next = new Set(prev);
           if (merged) {
@@ -434,7 +581,7 @@ export function StudyPlannerApp() {
           }
           return next;
         });
-        setSyllabusPages((prev) =>
+        updateSyllabusPages((prev) =>
           prev.map((x) =>
             x.pageNumber === page.pageNumber
               ? { ...x, extracted: true, unitsFound: incoming.units.length, error: null }
@@ -446,20 +593,52 @@ export function StudyPlannerApp() {
         }
       }
 
-      if (failedCount > 0) {
+      if (failedCount > 0 && exitKind !== "quota") {
         setErrorBanner(
           `${failedCount} syllabus ${failedCount === 1 ? "page" : "pages"} failed after retries. Completed pages were kept — see the Failed Pages panel below to retry or skip.`,
         );
       }
-      setBusyMessage(null);
+      if (activeRunIdRef.current === runId) {
+        setBusyMessage(null);
+      }
     } catch (err) {
-      setBusyMessage(null);
-      if ((err as { name?: string })?.name !== "AbortError") {
-        setErrorBanner("Syllabus extraction stopped unexpectedly. Your completed pages are kept.");
+      if (activeRunIdRef.current === runId) {
+        setBusyMessage(null);
+      }
+      if ((err as { name?: string })?.name === "AbortError") {
+        exitKind = "cancelled";
+      } else {
+        exitKind = "failed";
+        if (activeRunIdRef.current === runId) {
+          setErrorBanner("Syllabus extraction stopped unexpectedly. Your completed pages are kept.");
+        }
       }
     } finally {
-      setInFlightSyllabusPage(null);
-      abortRef.current = null;
+      if (activeRunIdRef.current === runId) {
+        setInFlightSyllabusPage(null);
+        abortRef.current = null;
+        extractingKindRef.current = null;
+        setExtractingKind(null);
+
+        const decision = resolvePostSyllabusAction({
+          papersQueued: papersQueuedRef.current,
+          pendingPaperPages: countPendingPaperPages(papersDataRef.current),
+          exitKind,
+        });
+        papersQueuedRef.current = false;
+        setPapersQueued(false);
+
+        if (decision.action === "start_papers") {
+          shouldAutoStartPapers = true;
+        } else if (decision.action === "block") {
+          setQueuedBlockedReason(decision.blockedReason);
+          setQueuedBlockedFailedCount(failedCount);
+        }
+      }
+    }
+
+    if (shouldAutoStartPapers && activeRunIdRef.current === runId) {
+      void handleExtractAllPapers(false);
     }
   }
 
@@ -469,7 +648,7 @@ export function StudyPlannerApp() {
     if (wasSkipped) syllabusSkippedRef.current.delete(pageNumber);
     else syllabusSkippedRef.current.add(pageNumber);
 
-    setSyllabusPages((prev) =>
+    updateSyllabusPages((prev) =>
       prev.map((pg) =>
         pg.pageNumber === pageNumber ? { ...pg, skipped: !wasSkipped, error: null } : pg,
       ),
@@ -482,7 +661,7 @@ export function StudyPlannerApp() {
     if (wasSkipped) paperSkippedRef.current.delete(key);
     else paperSkippedRef.current.add(key);
 
-    setPapers((prev) =>
+    updatePapers((prev) =>
       prev.map((p) =>
         p.id !== paperId
           ? p
@@ -501,24 +680,46 @@ export function StudyPlannerApp() {
     images: File[];
     imageGrouping: "combined" | "separate";
     initialSkipped: SkippedFile[];
+    pdfTypes: PaperType[];
+    imageTypes: PaperType[];
+    combinedImageType: PaperType | null;
   }) {
-    const { pdfs, images, imageGrouping, initialSkipped } = params;
+    const {
+      pdfs,
+      images,
+      imageGrouping,
+      initialSkipped,
+      pdfTypes,
+      imageTypes,
+      combinedImageType,
+    } = params;
     const skipped: SkippedFile[] = [...initialSkipped];
+    const currentPapers = papersDataRef.current;
+    const currentTotalPages = currentPapers.reduce((sum, p) => sum + p.pages.length, 0);
     const batches = planPaperBatches({
       pdfs,
       images,
       imageGrouping,
       fallbackType: examMode,
-      existingPaperCount: papers.length,
+      existingPaperCount: currentPapers.length,
     });
 
-    let remainingPapers = UPLOAD_LIMITS.maxPapers - papers.length;
-    let remainingPages = UPLOAD_LIMITS.maxTotalPaperPages - totalPaperPages;
+    let remainingPapers = UPLOAD_LIMITS.maxPapers - currentPapers.length;
+    let remainingPages = UPLOAD_LIMITS.maxTotalPaperPages - currentTotalPages;
     const createdPapers: PaperItem[] = [];
+    let pdfIdx = 0;
+    let imgIdx = 0;
 
     try {
-      setBusyMessage("Preparing past-paper pages in browser...");
+      setPreparingPapers(true);
       for (const batch of batches) {
+        const chosenPaperType: PaperType =
+          batch.kind === "pdf"
+            ? pdfTypes[pdfIdx++] ?? batch.paperType
+            : imageGrouping === "combined" && images.length >= 2
+              ? combinedImageType ?? batch.paperType
+              : imageTypes[imgIdx++] ?? batch.paperType;
+
         if (remainingPapers <= 0) {
           for (const f of batch.files) {
             skipped.push({
@@ -545,7 +746,7 @@ export function StudyPlannerApp() {
             createdPapers.push({
               id: `paper-${crypto.randomUUID()}`,
               label: batch.label,
-              paperType: batch.paperType,
+              paperType: chosenPaperType,
               pages: rendered.map((pg, idx) => ({
                 pageNumber: idx + 1,
                 dataUrl: pg.dataUrl,
@@ -596,7 +797,7 @@ export function StudyPlannerApp() {
             createdPapers.push({
               id: `paper-${crypto.randomUUID()}`,
               label: batch.label,
-              paperType: batch.paperType,
+              paperType: chosenPaperType,
               pages: pagesForPaper,
             });
             remainingPapers -= 1;
@@ -606,15 +807,26 @@ export function StudyPlannerApp() {
 
       if (createdPapers.length > 0) {
         setIsSampleMode(false);
-        setPapers((prev) => [...prev, ...createdPapers]);
+        const nextPapers = [...papersDataRef.current, ...createdPapers];
+        papersDataRef.current = nextPapers;
+        setPapers(nextPapers);
+        const nextMode = resolveAutoExamMode({
+          papers: nextPapers,
+          currentMode: examModeRef.current,
+          hasManualChoice: manualExamModeRef.current,
+        });
+        if (nextMode !== examModeRef.current) {
+          examModeRef.current = nextMode;
+          setExamMode(nextMode);
+        }
       }
       setSkippedFiles(skipped);
       if (createdPapers.length === 0 && skipped.length > 0) {
         setErrorBanner("No files were added. Check the skipped files list below.");
       }
-      setBusyMessage(null);
+      setPreparingPapers(false);
     } catch (err) {
-      setBusyMessage(null);
+      setPreparingPapers(false);
       setSkippedFiles(skipped);
       setErrorBanner(err instanceof Error ? err.message : "Could not load past paper files.");
     }
@@ -629,10 +841,23 @@ export function StudyPlannerApp() {
     if (paperInputRef.current) paperInputRef.current.value = "";
 
     const { pdfs, images, skipped } = partitionSelectedFiles(files);
+    const currentPapers = papersDataRef.current;
+    const currentTotalPages = currentPapers.reduce((sum, p) => sum + p.pages.length, 0);
 
-    if (pdfs.length + images.length > 0 && (papers.length >= UPLOAD_LIMITS.maxPapers || totalPaperPages >= UPLOAD_LIMITS.maxTotalPaperPages)) {
+    if (pdfs.length + images.length === 0) {
+      setSkippedFiles(skipped);
+      if (skipped.length > 0) {
+        setErrorBanner("No files were added. Check the skipped files list below.");
+      }
+      return;
+    }
+
+    if (
+      currentPapers.length >= UPLOAD_LIMITS.maxPapers ||
+      currentTotalPages >= UPLOAD_LIMITS.maxTotalPaperPages
+    ) {
       const reason =
-        papers.length >= UPLOAD_LIMITS.maxPapers
+        currentPapers.length >= UPLOAD_LIMITS.maxPapers
           ? `Skipped — already at the ${UPLOAD_LIMITS.maxPapers}-paper limit.`
           : `Skipped — already at the ${UPLOAD_LIMITS.maxTotalPaperPages}-page total limit.`;
       setSkippedFiles([
@@ -643,26 +868,25 @@ export function StudyPlannerApp() {
       return;
     }
 
-    if (images.length >= 2) {
-      setPendingUpload({ pdfs, images, initialSkipped: skipped });
-      return;
-    }
-
-    await processPaperSelection({
+    setPendingUpload({
       pdfs,
       images,
-      imageGrouping: "separate",
       initialSkipped: skipped,
+      imageGrouping: images.length >= 2 ? "combined" : "separate",
+      pdfTypes: pdfs.map((f) => detectPaperTypeFromFilename(f.name)),
+      imageTypes: images.map((f) => detectPaperTypeFromFilename(f.name)),
+      combinedImageType:
+        images.length >= 2 ? detectPaperTypeFromFilenames(images.map((f) => f.name)) : null,
     });
   }
 
   async function handleRotatePaperPage(paperId: string, pageNumber: number, delta: 90 | -90) {
-    const paper = papers.find((p) => p.id === paperId);
+    const paper = papersDataRef.current.find((p) => p.id === paperId);
     const page = paper?.pages.find((pg) => pg.pageNumber === pageNumber);
     if (!page) return;
     try {
       const rotated = await rotateImageDataUrl(page.dataUrl, delta);
-      setPapers((prev) =>
+      updatePapers((prev) =>
         prev.map((p) =>
           p.id !== paperId
             ? p
@@ -682,7 +906,7 @@ export function StudyPlannerApp() {
   }
 
   function handleRemovePaperPage(paperId: string, pageNumber: number) {
-    const target = papers.find((p) => p.id === paperId);
+    const target = papersDataRef.current.find((p) => p.id === paperId);
     if (target) {
       for (const pg of target.pages) {
         paperSkippedRef.current.delete(paperPageKey(paperId, pg.pageNumber));
@@ -695,7 +919,7 @@ export function StudyPlannerApp() {
           }
         });
     }
-    setPapers((prev) =>
+    updatePapers((prev) =>
       prev
         .map((p) =>
           p.id !== paperId
@@ -713,7 +937,18 @@ export function StudyPlannerApp() {
   }
 
   function handleUpdatePaperMeta(paperId: string, patch: Partial<Pick<PaperItem, "label" | "paperType">>) {
-    setPapers((prev) => prev.map((p) => (p.id === paperId ? { ...p, ...patch } : p)));
+    updatePapers((prev) =>
+      prev.map((p) => {
+        if (p.id !== paperId) return p;
+        const nextType = patch.paperType ?? p.paperType;
+        const matchesDetected = p.detectedPaperType && nextType === p.detectedPaperType;
+        return {
+          ...p,
+          ...patch,
+          ...(matchesDetected ? { headerMismatchDismissed: false } : {}),
+        };
+      }),
+    );
     setQuestions((prev) =>
       prev.map((q) =>
         q.paperId === paperId
@@ -727,33 +962,71 @@ export function StudyPlannerApp() {
     );
   }
 
+  function handleDismissHeaderMismatch(paperId: string) {
+    updatePapers((prev) =>
+      prev.map((p) => (p.id === paperId ? { ...p, headerMismatchDismissed: true } : p)),
+    );
+  }
+
   function handleDeletePaper(paperId: string) {
-    setPapers((prev) => prev.filter((p) => p.id !== paperId));
+    const target = papersDataRef.current.find((p) => p.id === paperId);
+    if (target) {
+      for (const pg of target.pages) {
+        paperSkippedRef.current.delete(paperPageKey(paperId, pg.pageNumber));
+      }
+    }
+    updatePapers((prev) => prev.filter((p) => p.id !== paperId));
     setQuestions((prev) => prev.filter((q) => q.paperId !== paperId));
   }
 
-  async function handleExtractAllPapers(onlyFailed = false) {
-    const pendingTotal = papers.reduce(
+  async function handleExtractAllPapers(
+    onlyFailed = false,
+    options?: { ignoreSyllabus?: boolean },
+  ) {
+    if (extractingKindRef.current === "syllabus") {
+      papersQueuedRef.current = true;
+      setPapersQueued(true);
+      setQueuedBlockedReason(null);
+      setQueuedBlockedFailedCount(0);
+      return;
+    }
+    if (extractingKindRef.current !== null) return;
+
+    const papersSnapshot = papersDataRef.current;
+    const pendingTotal = papersSnapshot.reduce(
       (sum, p) =>
         sum +
-        p.pages.filter((pg) =>
-          onlyFailed ? !pg.extracted && !pg.skipped && Boolean(pg.error) : !pg.extracted && !pg.skipped,
-        ).length,
+        p.pages.filter((pg) => {
+          const pKey = paperPageKey(p.id, pg.pageNumber);
+          return onlyFailed
+            ? !pg.extracted && !paperSkippedRef.current.has(pKey) && Boolean(pg.error)
+            : !pg.extracted && !paperSkippedRef.current.has(pKey);
+        }).length,
       0,
     );
     if (pendingTotal === 0) return;
 
+    const syllabusForRun = options?.ignoreSyllabus
+      ? { units: [], unclearItems: [] }
+      : syllabusDataRef.current ?? { units: [], unclearItems: [] };
+
     setErrorBanner(null);
+    clearQueueState();
     const controller = new AbortController();
+    const runId = ++activeRunIdRef.current;
     abortRef.current = controller;
+    extractingKindRef.current = "papers";
+    setExtractingKind("papers");
 
     let done = 0;
     let failedCount = 0;
     let stoppedForQuota = false;
     try {
-      for (const paper of papers) {
+      for (const paper of papersSnapshot) {
         if (stoppedForQuota) break;
         let prevHint = "";
+        let prevPageQuestions: QuestionRecord[] = [];
+        let prevTrailingOrPending = false;
         for (const pg of paper.pages) {
           const pKey = paperPageKey(paper.id, pg.pageNumber);
           const shouldProcess = onlyFailed
@@ -761,9 +1034,13 @@ export function StudyPlannerApp() {
             : !pg.extracted && !paperSkippedRef.current.has(pKey);
           if (!shouldProcess) continue;
 
-          if (done > 0 && config.recommendedDelayMs > 0) {
+          const pacingDelay = computePacingDelayMs(
+            lastRequestFinishedAtRef.current,
+            config.recommendedDelayMs,
+          );
+          if (pacingDelay > 0) {
             await waitWithCountdown(
-              config.recommendedDelayMs,
+              pacingDelay,
               `${paper.label} page ${pg.pageNumber} (${done + 1}/${pendingTotal})`,
               controller.signal,
               () => paperSkippedRef.current.has(pKey),
@@ -776,13 +1053,19 @@ export function StudyPlannerApp() {
           done += 1;
           setBusyMessage(`Extracting ${paper.label} — page ${pg.pageNumber} (${done}/${pendingTotal})...`);
 
-          const blob = await dataUrlToBlob(pg.dataUrl);
+          const latestPaper = papersDataRef.current.find((p) => p.id === paper.id) ?? paper;
+          const latestPg = latestPaper.pages.find((x) => x.pageNumber === pg.pageNumber) ?? pg;
+          const blob = await dataUrlToBlob(latestPg.dataUrl);
           const outcome = await runWithPageRetry<{
             skippedByUser?: boolean;
             data?: {
               questions?: Array<
                 Omit<QuestionRecord, "id" | "paperId" | "paperLabel" | "paperType" | "pageNumber">
               >;
+              detectedExamType?: PaperType | null;
+              detectedExamHeader?: string | null;
+              trailingOrPending?: boolean;
+              startsWithOr?: boolean;
             };
             usage?: TokenUsage;
           }>({
@@ -794,8 +1077,8 @@ export function StudyPlannerApp() {
               await waitWithCountdown(
                 ms,
                 isOverloaded
-                  ? `retrying ${paper.label} p.${pg.pageNumber} on fallback model (attempt ${nextAttempt}/3)`
-                  : `retrying ${paper.label} p.${pg.pageNumber} (attempt ${nextAttempt}/3)`,
+                  ? `retrying ${latestPaper.label} p.${pg.pageNumber} on fallback model (attempt ${nextAttempt}/3)`
+                  : `retrying ${latestPaper.label} p.${pg.pageNumber} (attempt ${nextAttempt}/3)`,
                 sig,
                 () => paperSkippedRef.current.has(pKey),
               );
@@ -806,13 +1089,14 @@ export function StudyPlannerApp() {
                 return { ok: true, value: { skippedByUser: true } };
               }
 
+              const activePaper = papersDataRef.current.find((p) => p.id === paper.id) ?? latestPaper;
               const form = new FormData();
               form.append("file", new File([blob], `${paper.id}-p${pg.pageNumber}.jpg`, { type: "image/jpeg" }));
-              form.append("paperLabel", paper.label);
-              form.append("paperType", paper.paperType);
+              form.append("paperLabel", activePaper.label);
+              form.append("paperType", activePaper.paperType);
               form.append("pageNumber", String(pg.pageNumber));
-              form.append("totalPages", String(paper.pages.length));
-              form.append("syllabusJson", JSON.stringify(syllabus ?? { units: [], unclearItems: [] }));
+              form.append("totalPages", String(activePaper.pages.length));
+              form.append("syllabusJson", JSON.stringify(syllabusForRun));
               if (preferFallback) form.append("preferFallback", "1");
               if (prevHint) form.append("previousQuestionHint", prevHint);
 
@@ -834,13 +1118,14 @@ export function StudyPlannerApp() {
                 }
                 return { ok: true, value: payload };
               } finally {
+                lastRequestFinishedAtRef.current = Date.now();
                 setInFlightPaperPage(null);
               }
             },
           });
 
           if (!outcome.ok) {
-            setPapers((prev) =>
+            updatePapers((prev) =>
               prev.map((p) =>
                 p.id !== paper.id
                   ? p
@@ -859,80 +1144,301 @@ export function StudyPlannerApp() {
             }
             failedCount += 1;
             prevHint = "";
+            prevPageQuestions = [];
+            prevTrailingOrPending = false;
             continue;
           }
 
           if (outcome.value.skippedByUser) {
             prevHint = "";
+            prevPageQuestions = [];
+            prevTrailingOrPending = false;
             continue;
           }
 
+          const activePaper = papersDataRef.current.find((p) => p.id === paper.id) ?? latestPaper;
           const extractedQuestions = outcome.value.data?.questions ?? [];
-          const newRecords: QuestionRecord[] = extractedQuestions.map((q) => ({
+          const detectedType = outcome.value.data?.detectedExamType ?? null;
+          const detectedHeader = outcome.value.data?.detectedExamHeader ?? null;
+          const trailingOrPending = Boolean(outcome.value.data?.trailingOrPending);
+          const startsWithOr = Boolean(outcome.value.data?.startsWithOr);
+          const extractedWithoutSyllabus = syllabusForRun.units.length === 0;
+          const rawNewRecords: QuestionRecord[] = extractedQuestions.map((q) => ({
             ...q,
             id: `q-${crypto.randomUUID()}`,
             paperId: paper.id,
-            paperLabel: paper.label,
-            paperType: paper.paperType,
+            paperLabel: activePaper.label,
+            paperType: activePaper.paperType,
             pageNumber: pg.pageNumber,
+            ...(extractedWithoutSyllabus ? { extractedWithoutSyllabus: true } : {}),
           }));
 
-          setQuestions((prev) => [...prev, ...newRecords]);
-          setPapers((prev) =>
-            prev.map((p) =>
-              p.id !== paper.id
-                ? p
-                : {
-                    ...p,
-                    pages: p.pages.map((x) =>
-                      x.pageNumber === pg.pageNumber ? { ...x, extracted: true, error: null } : x,
-                    ),
-                  },
-            ),
+          // Deterministically link OR alternatives that span a page break (e.g. Q3(a)+(b) on p.1, OR Q3(c) on p.2)
+          const linked = linkCrossPageOrAlternatives({
+            previousPageQuestions: prevPageQuestions,
+            newPageQuestions: rawNewRecords,
+            prevTrailingOrPending,
+            newPageStartsWithOr: startsWithOr,
+          });
+          const newRecords = linked.updatedNew;
+          const updatedPrevMap = new Map(linked.updatedPrevious.map((q) => [q.id, q]));
+
+          setQuestions((prev) => [
+            ...prev.map((q) => updatedPrevMap.get(q.id) ?? q),
+            ...newRecords,
+          ]);
+          updatePapers((prev) =>
+            prev.map((p) => {
+              if (p.id !== paper.id) return p;
+              const shouldUpdateDetected =
+                detectedType !== null &&
+                (!p.detectedPaperType ||
+                  (detectedType !== p.paperType && p.detectedPaperType === p.paperType));
+              const isNewMismatch =
+                shouldUpdateDetected && detectedType !== p.detectedPaperType;
+              return {
+                ...p,
+                ...(shouldUpdateDetected
+                  ? {
+                      detectedPaperType: detectedType,
+                      detectedHeaderText: detectedHeader,
+                      headerMismatchDismissed: isNewMismatch ? false : p.headerMismatchDismissed,
+                    }
+                  : {}),
+                pages: p.pages.map((x) =>
+                  x.pageNumber === pg.pageNumber ? { ...x, extracted: true, error: null } : x,
+                ),
+              };
+            }),
           );
 
           if (outcome.value.usage) {
             setUsage((prev) => addUsage(prev, outcome.value.usage as TokenUsage));
           }
 
-          const lastQ = newRecords[newRecords.length - 1];
-          prevHint = lastQ
-            ? `${lastQ.questionNumber ?? "?"}: ${lastQ.text.slice(0, 180)} (eitherOrGroup: ${lastQ.eitherOrGroup ?? "none"})`
-            : "";
+          prevPageQuestions = newRecords;
+          prevTrailingOrPending = trailingOrPending;
+          prevHint = buildPreviousPageHint(newRecords, trailingOrPending);
         }
       }
 
-      if (!stoppedForQuota && failedCount > 0) {
+      if (!stoppedForQuota && failedCount > 0 && activeRunIdRef.current === runId) {
         setErrorBanner(
           `${failedCount} past-paper ${failedCount === 1 ? "page" : "pages"} failed after retries. Completed pages were kept — rankings may be incomplete until failed pages are retried or reviewed.`,
         );
       }
-      setBusyMessage(null);
-      setActiveTab("rankings");
+      if (activeRunIdRef.current === runId) {
+        setBusyMessage(null);
+        setActiveTab("rankings");
+      }
     } catch (err) {
-      setBusyMessage(null);
-      if ((err as { name?: string })?.name !== "AbortError") {
-        setErrorBanner("Past-paper extraction stopped unexpectedly. Your completed pages are kept.");
+      if (activeRunIdRef.current === runId) {
+        setBusyMessage(null);
+        if ((err as { name?: string })?.name !== "AbortError") {
+          setErrorBanner("Past-paper extraction stopped unexpectedly. Your completed pages are kept.");
+        }
       }
     } finally {
-      setInFlightPaperPage(null);
-      abortRef.current = null;
+      if (activeRunIdRef.current === runId) {
+        setInFlightPaperPage(null);
+        abortRef.current = null;
+        extractingKindRef.current = null;
+        setExtractingKind(null);
+      }
+    }
+  }
+
+  async function handleTagUntaggedQuestions(overrideTargets?: QuestionRecord[]) {
+    const activeSyllabus = syllabusDataRef.current;
+    if (!activeSyllabus || activeSyllabus.units.length === 0) return;
+    if (extractingKindRef.current !== null) return;
+
+    const toTag =
+      overrideTargets && overrideTargets.length > 0
+        ? overrideTargets
+        : questions.filter((q) => Boolean(q.extractedWithoutSyllabus));
+    if (toTag.length === 0) return;
+
+    setErrorBanner(null);
+    const controller = new AbortController();
+    const runId = ++activeRunIdRef.current;
+    abortRef.current = controller;
+    extractingKindRef.current = "tagging";
+    setExtractingKind("tagging");
+
+    const batchSize = 25;
+    const batches: Array<typeof toTag> = [];
+    for (let i = 0; i < toTag.length; i += batchSize) {
+      batches.push(toTag.slice(i, i + batchSize));
+    }
+
+    let failedBatches = 0;
+    try {
+      for (let b = 0; b < batches.length; b += 1) {
+        const batch = batches[b];
+        const pacingDelay = computePacingDelayMs(
+          lastRequestFinishedAtRef.current,
+          config.recommendedDelayMs,
+        );
+        if (pacingDelay > 0) {
+          await waitWithCountdown(
+            pacingDelay,
+            `tagging questions (${b + 1}/${batches.length})`,
+            controller.signal,
+          );
+        }
+
+        setBusyMessage(
+          batches.length === 1
+            ? `Tagging ${batch.length} ${batch.length === 1 ? "question" : "questions"} with syllabus topics...`
+            : `Tagging questions batch ${b + 1}/${batches.length} (${batch.length} items)...`,
+        );
+
+        const outcome = await runWithPageRetry<{
+          data?: {
+            tags?: Array<{
+              id: string;
+              unit: number | null;
+              topic: string | null;
+              reason: string | null;
+            }>;
+          };
+          usage?: TokenUsage;
+        }>({
+          maxRetries: 2,
+          delaysMs: [4000, 8000],
+          signal: controller.signal,
+          waitFn: async (ms, nextAttempt, isOverloaded, sig) => {
+            if (!sig) return;
+            await waitWithCountdown(
+              ms,
+              isOverloaded
+                ? `retrying question tagging on fallback model (attempt ${nextAttempt}/3)`
+                : `retrying question tagging (attempt ${nextAttempt}/3)`,
+              sig,
+            );
+          },
+          execute: async (_attempt, preferFallback) => {
+            try {
+              const res = await fetch("/api/tag-questions", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  syllabus: activeSyllabus,
+                  questions: batch.map((q) => ({ id: q.id, text: q.text })),
+                  ...(preferFallback ? { preferFallback: true } : {}),
+                }),
+                signal: controller.signal,
+              });
+              const payload = await res.json().catch(() => ({}));
+              if (!res.ok) {
+                return {
+                  ok: false,
+                  status: res.status,
+                  code: typeof payload.code === "string" ? payload.code : null,
+                  error: typeof payload.error === "string" ? payload.error : null,
+                };
+              }
+              return { ok: true, value: payload };
+            } finally {
+              lastRequestFinishedAtRef.current = Date.now();
+            }
+          },
+        });
+
+        if (!outcome.ok) {
+          if (outcome.isQuota) {
+            setQuotaBanner(outcome.error);
+            break;
+          }
+          failedBatches += 1;
+          continue;
+        }
+
+        const tagMap = new Map(
+          (outcome.value.data?.tags ?? []).map((t) => [t.id, t]),
+        );
+        const batchIds = new Set(batch.map((q) => q.id));
+
+        setQuestions((prev) =>
+          prev.map((q) => {
+            if (!batchIds.has(q.id)) return q;
+            const matched = tagMap.get(q.id);
+            const nextUnit = matched?.unit ?? q.unit;
+            const nextTopic = matched?.topic ?? q.topic;
+            const hasFullTag = nextUnit !== null && Boolean(nextTopic);
+
+            const filteredReasons = q.unclearReasons.filter(
+              (r) => !/no syllabus|unit.*topic|topic.*syllabus/i.test(r),
+            );
+            if (!hasFullTag) {
+              const reason =
+                matched?.reason ??
+                "Could not confidently match this question to a syllabus topic.";
+              if (!filteredReasons.includes(reason)) {
+                filteredReasons.push(reason);
+              }
+            }
+            const nextStatus: "clear" | "unclear" =
+              hasFullTag && q.marks !== null && filteredReasons.length === 0
+                ? "clear"
+                : "unclear";
+
+            return {
+              ...q,
+              unit: nextUnit,
+              topic: nextTopic,
+              status: nextStatus,
+              unclearReasons: filteredReasons,
+              extractedWithoutSyllabus: false,
+            };
+          }),
+        );
+
+        if (outcome.value.usage) {
+          setUsage((prev) => addUsage(prev, outcome.value.usage as TokenUsage));
+        }
+      }
+
+      if (failedBatches > 0 && activeRunIdRef.current === runId) {
+        setErrorBanner(
+          "Could not finish tagging some questions. You can retry tagging in a moment or edit topics manually.",
+        );
+      }
+      if (activeRunIdRef.current === runId) {
+        setBusyMessage(null);
+      }
+    } catch (err) {
+      if (activeRunIdRef.current === runId) {
+        setBusyMessage(null);
+        if ((err as { name?: string })?.name !== "AbortError") {
+          setErrorBanner("Question tagging stopped unexpectedly. Completed tags were kept.");
+        }
+      }
+    } finally {
+      if (activeRunIdRef.current === runId) {
+        abortRef.current = null;
+        extractingKindRef.current = null;
+        setExtractingKind(null);
+      }
     }
   }
 
   function handleSkipAllFailed() {
-    for (const pg of syllabusPages) {
+    for (const pg of syllabusPagesRef.current) {
       if (!pg.extracted && pg.error) syllabusSkippedRef.current.add(pg.pageNumber);
     }
-    for (const p of papers) {
+    for (const p of papersDataRef.current) {
       for (const pg of p.pages) {
         if (!pg.extracted && pg.error) paperSkippedRef.current.add(paperPageKey(p.id, pg.pageNumber));
       }
     }
-    setSyllabusPages((prev) =>
+    setQueuedBlockedReason(null);
+    setQueuedBlockedFailedCount(0);
+    updateSyllabusPages((prev) =>
       prev.map((pg) => (!pg.extracted && pg.error ? { ...pg, skipped: true, error: null } : pg)),
     );
-    setPapers((prev) =>
+    updatePapers((prev) =>
       prev.map((p) => ({
         ...p,
         pages: p.pages.map((pg) =>
@@ -943,11 +1449,13 @@ export function StudyPlannerApp() {
   }
 
   async function handleRetryFailedPages() {
-    const hasFailedSyllabus = syllabusPages.some((pg) => !pg.extracted && !pg.skipped && Boolean(pg.error));
+    setQueuedBlockedReason(null);
+    setQueuedBlockedFailedCount(0);
+    const hasFailedSyllabus = syllabusPagesRef.current.some((pg) => !pg.extracted && !pg.skipped && Boolean(pg.error));
     if (hasFailedSyllabus) {
       await handleExtractSyllabus(true);
     }
-    const hasFailedPapers = papers.some((p) =>
+    const hasFailedPapers = papersDataRef.current.some((p) =>
       p.pages.some((pg) => !pg.extracted && !pg.skipped && Boolean(pg.error)),
     );
     if (hasFailedPapers) {
@@ -999,7 +1507,7 @@ export function StudyPlannerApp() {
   }
 
   function handleRenameTopic(unitNumber: number, oldName: string, newName: string) {
-    setSyllabus((prev) => {
+    updateSyllabus((prev) => {
       if (!prev) return prev;
       return {
         ...prev,
@@ -1030,7 +1538,7 @@ export function StudyPlannerApp() {
   }
 
   function handleMergeTopics(unitNumber: number, sourceName: string, targetName: string, mergedName: string) {
-    setSyllabus((prev) => {
+    updateSyllabus((prev) => {
       if (!prev) return prev;
       return {
         ...prev,
@@ -1067,9 +1575,9 @@ export function StudyPlannerApp() {
     );
   }
 
-  function handleAddManualQuestion() {
+  function handleAddManualQuestion(): string | null {
     const firstPaper = papers[0];
-    if (!firstPaper) return;
+    if (!firstPaper) return null;
     const id = `q-${crypto.randomUUID()}`;
     setQuestions((prev) => [
       {
@@ -1090,6 +1598,27 @@ export function StudyPlannerApp() {
       ...prev,
     ]);
     setHighlightedQuestionId(id);
+    return id;
+  }
+
+  function togglePaperThumbs(paperId: string) {
+    setExpandedPaperThumbs((prev) => {
+      const next = new Set(prev);
+      if (next.has(paperId)) next.delete(paperId);
+      else next.add(paperId);
+      return next;
+    });
+  }
+
+  function expandFailedThumbs() {
+    if (failedSyllabusPages.length > 0) setShowSyllabusThumbs(true);
+    if (failedPaperPages.length > 0) {
+      setExpandedPaperThumbs((prev) => {
+        const next = new Set(prev);
+        for (const fp of failedPaperPages) next.add(fp.paperId);
+        return next;
+      });
+    }
   }
 
   const pendingSyllabusPages = syllabusPages.filter((pg) => !pg.extracted && !pg.skipped).length;
@@ -1109,80 +1638,182 @@ export function StudyPlannerApp() {
   const skippedPaperCount = papers.reduce((sum, p) => sum + p.pages.filter((pg) => pg.skipped).length, 0);
   const hasFailedPages = failedSyllabusPages.length > 0 || failedPaperPages.length > 0;
 
+  const hasAnyData = isSampleMode || Boolean(syllabus) || papers.length > 0 || syllabusPages.length > 0;
+  const step1Done = Boolean(syllabus && syllabus.units.length > 0);
+  const step2Done = questions.length > 0;
+  const step3Done = rankingResult.topics.length > 0;
+
   return (
     <div className="app-shell">
       <header className="header">
         <div className="brand">
-          <h1>
-            <BookOpen size={24} className="brand-icon" />
-            Study Planner
-          </h1>
-          <p>Extract past-paper questions with AI vision, edit flagged items, and rank high-value topics.</p>
+          <BookOpen size={22} className="brand-icon" aria-hidden="true" />
+          <h1>Study Planner</h1>
         </div>
 
         <div className="header-actions">
-          <div className="segmented" role="tablist" aria-label="Exam mode">
-            <button
-              type="button"
-              className={examMode === "mid-term" ? "active" : ""}
-              onClick={() => setExamMode("mid-term")}
-            >
-              Mid-term
-            </button>
-            <button
-              type="button"
-              className={examMode === "term-end" ? "active" : ""}
-              onClick={() => setExamMode("term-end")}
-            >
-              Term-end
-            </button>
+          <div className="preparing-switch">
+            <span className="preparing-label" id="preparing-for-label">
+              Preparing for:
+            </span>
+            <div className="segmented" role="group" aria-labelledby="preparing-for-label">
+              <button
+                type="button"
+                className={examMode === "mid-term" ? "active" : ""}
+                aria-pressed={examMode === "mid-term"}
+                onClick={() => {
+                  manualExamModeRef.current = true;
+                  examModeRef.current = "mid-term";
+                  setExamMode("mid-term");
+                }}
+              >
+                Mid-term
+              </button>
+              <button
+                type="button"
+                className={examMode === "term-end" ? "active" : ""}
+                aria-pressed={examMode === "term-end"}
+                onClick={() => {
+                  manualExamModeRef.current = true;
+                  examModeRef.current = "term-end";
+                  setExamMode("term-end");
+                }}
+              >
+                Term-end
+              </button>
+            </div>
           </div>
 
           <ThemeToggle />
 
-          <button type="button" className="btn btn-primary" onClick={handleLoadSample}>
-            <Sparkles size={15} /> Try sample
-          </button>
-
-          {syllabus || papers.length > 0 || questions.length > 0 ? (
-            <button type="button" className="btn" onClick={handleReset}>
+          {hasAnyData ? (
+            <button type="button" className="btn btn-sm" onClick={handleReset}>
               Clear session
             </button>
           ) : null}
         </div>
       </header>
 
-      {!isSampleMode && !syllabus && papers.length === 0 && syllabusPages.length === 0 ? (
-        <section
-          className="card"
-          style={{
-            background: "var(--accent-soft)",
-            borderColor: "var(--accent-border)",
-            display: "flex",
-            flexWrap: "wrap",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 16,
-          }}
-        >
-          <div style={{ flex: 1, minWidth: 240 }}>
-            <h2 style={{ margin: "0 0 4px", fontSize: "1.18rem", fontWeight: 700, color: "var(--accent-text)" }}>
-              Start instantly with sample data
-            </h2>
-            <p style={{ margin: 0, fontSize: "0.9rem", color: "var(--text-muted)" }}>
-              No login, no file upload, and uses <strong>zero AI quota</strong>. Opens preloaded DBMS Mid-term &amp; Term-end papers with topic rankings right away.
-            </p>
+      {!hasAnyData ? (
+        <section className="hero" aria-label="Introduction">
+          <h2>Know what to study first</h2>
+          <p className="hero-sub">
+            Turn your syllabus and past papers into a ranked study map ordered by paper frequency and marks — with every topic linked back to the exact exam question.
+          </p>
+          <div className="hero-actions">
+            <button type="button" className="btn btn-primary hero-cta" onClick={handleLoadSample}>
+              <Sparkles size={17} aria-hidden="true" /> Try sample
+            </button>
+            <button
+              type="button"
+              className="btn hero-cta"
+              onClick={() => syllabusRef.current?.scrollIntoView({ behavior: "smooth", block: "start" })}
+            >
+              Upload your own
+            </button>
           </div>
-          <button
-            type="button"
-            className="btn btn-primary"
-            style={{ padding: "11px 22px", fontSize: "0.96rem" }}
-            onClick={handleLoadSample}
-          >
-            <Sparkles size={17} /> Try sample
-          </button>
+          <p className="hero-hint">
+            Try sample needs no login, no upload, and uses zero AI quota — opens ranked topics straight away.
+          </p>
+
+          <div className="rank-card unit-tone-3 hero-example" aria-label="Example topic card">
+            <div className="rank-top">
+              <div className="rank-heading">
+                <span className="rank-num" aria-hidden="true">
+                  1
+                </span>
+                <div style={{ minWidth: 0 }}>
+                  <div className="rank-topic-name">Normalization (1NF–BCNF)</div>
+                  <div className="rank-meta-line">
+                    <span className="unit-pill">Unit 3</span>
+                    <span className="freq-wrap">
+                      <span>asked in 2 of 2 papers</span>
+                      <span className="freq-dots" aria-hidden="true">
+                        <span className="freq-dot filled" />
+                        <span className="freq-dot filled" />
+                      </span>
+                    </span>
+                  </div>
+                </div>
+              </div>
+              <div className="rank-metrics">
+                <span className="badge badge-accent">Example</span>
+              </div>
+            </div>
+            <div className="marks-block">
+              <div className="marks-bar-track" aria-hidden="true">
+                <div className="marks-bar-fill" style={{ width: "82%" }} />
+              </div>
+              <div className="marks-label">24 marks</div>
+            </div>
+            <div className="source-chips" aria-hidden="true">
+              <span className="hero-example-chip">
+                <FileText size={11} /> Term-end 2024 · Q3 · 12m
+              </span>
+              <span className="hero-example-chip">
+                <FileText size={11} /> Term-end 2023 · Q3 · 12m
+              </span>
+            </div>
+          </div>
         </section>
       ) : null}
+
+      <nav className="stepper" aria-label="Study Planner steps">
+        <button
+          type="button"
+          className={`step-btn step-1 ${step1Done ? "done" : syllabusPages.length > 0 ? "active" : ""}`}
+          onClick={() => syllabusRef.current?.scrollIntoView({ behavior: "smooth", block: "start" })}
+        >
+          <span className="step-num">1</span>
+          <span>
+            <div className="step-title">Syllabus</div>
+            <div className="step-status">
+              {step1Done
+                ? `${syllabus!.units.length} units ready`
+                : pendingSyllabusPages > 0
+                  ? `${pendingSyllabusPages} pending`
+                  : "Upload PDF"}
+            </div>
+          </span>
+        </button>
+
+        <button
+          type="button"
+          className={`step-btn step-2 ${step2Done ? "done" : papers.length > 0 ? "active" : ""}`}
+          onClick={() => papersRef.current?.scrollIntoView({ behavior: "smooth", block: "start" })}
+        >
+          <span className="step-num">2</span>
+          <span>
+            <div className="step-title">Papers</div>
+            <div className="step-status">
+              {papersQueued && extractingKind === "syllabus"
+                ? "Waiting for syllabus"
+                : papers.length > 0
+                  ? `${papers.length} ${papers.length === 1 ? "paper" : "papers"} · ${totalPaperPages}p`
+                  : "Upload PDFs or photos"}
+            </div>
+          </span>
+        </button>
+
+        <button
+          type="button"
+          className={`step-btn step-3 ${step3Done ? "done active" : ""}`}
+          onClick={() => {
+            setActiveTab("rankings");
+            resultsRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+          }}
+        >
+          <span className="step-num">3</span>
+          <span>
+            <div className="step-title">Study map</div>
+            <div className="step-status">
+              {step3Done
+                ? `${rankingResult.topics.length} ranked topics`
+                : "See rankings"}
+            </div>
+          </span>
+        </button>
+      </nav>
 
       {quotaBanner ? (
         <div className="banner banner-warn">
@@ -1228,7 +1859,7 @@ export function StudyPlannerApp() {
         </div>
       ) : null}
 
-      {hasFailedPages && !busyMessage ? (
+      {hasFailedPages && !extractingKind ? (
         <div className="banner banner-err">
           <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: 2 }} />
           <div style={{ flex: 1 }}>
@@ -1259,6 +1890,9 @@ export function StudyPlannerApp() {
               </button>
               <button type="button" className="btn btn-sm" onClick={handleSkipAllFailed}>
                 Skip failed pages
+              </button>
+              <button type="button" className="btn btn-ghost btn-sm" onClick={expandFailedThumbs}>
+                Review pages
               </button>
             </div>
           </div>
@@ -1297,9 +1931,16 @@ export function StudyPlannerApp() {
       ) : null}
 
       {busyMessage ? (
-        <div className="banner banner-info">
+        <div className="banner banner-info" role="status" aria-live="polite">
           <Loader2 size={16} className="spin" style={{ flexShrink: 0, marginTop: 2 }} />
-          <div style={{ flex: 1 }}>{busyMessage}</div>
+          <div style={{ flex: 1, display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+            <span>{busyMessage}</span>
+            {papersQueued && extractingKind === "syllabus" ? (
+              <span className="badge badge-accent">
+                <Clock size={11} aria-hidden="true" /> Papers queued: Waiting for syllabus
+              </span>
+            ) : null}
+          </div>
           {abortRef.current ? (
             <button type="button" className="btn btn-sm" onClick={() => abortRef.current?.abort()}>
               Cancel
@@ -1308,49 +1949,19 @@ export function StudyPlannerApp() {
         </div>
       ) : null}
 
-      <section className="stats-row">
-        <div className="stat-card">
-          <div className="stat-label">Exam Mode</div>
-          <div className="stat-value">{examMode === "mid-term" ? "Mid-term" : "Term-end"}</div>
-          <div className="stat-sub">
-            {examMode === "mid-term" ? "Uses Mid-term papers first" : "Uses Term-end papers"}
-          </div>
-        </div>
-        <div className="stat-card">
-          <div className="stat-label">Past Papers</div>
-          <div className="stat-value">
-            {papers.length} <span className="stat-muted">/ {UPLOAD_LIMITS.maxPapers}</span>
-          </div>
-          <div className="stat-sub">
-            {totalPaperPages} / {UPLOAD_LIMITS.maxTotalPaperPages} pages total
-          </div>
-        </div>
-        <div className="stat-card">
-          <div className="stat-label">Questions Extracted</div>
-          <div className="stat-value">{questions.length}</div>
-          <div className="stat-sub">
-            {unclearCount > 0 ? `${unclearCount} flagged unclear` : "All clear"}
-          </div>
-        </div>
-        <div className="stat-card">
-          <div className="stat-label">Session Cost (Est.)</div>
-          <div className="stat-value">{formatUsd(estimateCostUsd(usage, config.provider), config.provider)}</div>
-          <div className="stat-sub">
-            {usage.totalTokens.toLocaleString()} tokens ({usage.inputTokens.toLocaleString()} in / {usage.outputTokens.toLocaleString()} out)
-          </div>
-        </div>
-      </section>
-
       <div className="grid-2">
-        {/* Syllabus Card */}
-        <section className="card">
+        {/* Step 1: Syllabus Card */}
+        <section className="card" ref={syllabusRef}>
           <div className="card-header">
-            <h2>1. Syllabus PDF</h2>
+            <h2>
+              <span className="step-badge step-badge-1">1</span>
+              Syllabus
+            </h2>
             {pendingSyllabusPages > 0 ? (
               <button
                 type="button"
                 className="btn btn-primary btn-sm"
-                disabled={uploadsBlocked || Boolean(busyMessage)}
+                disabled={uploadsBlocked || Boolean(extractingKind) || preparingSyllabus}
                 onClick={() => handleExtractSyllabus(false)}
               >
                 {extractedSyllabusPages > 0
@@ -1360,11 +1971,13 @@ export function StudyPlannerApp() {
             ) : null}
           </div>
           <p className="card-desc">
-            1 PDF, max {Math.round(UPLOAD_LIMITS.syllabusMaxFileBytes / (1024 * 1024))} MB / {UPLOAD_LIMITS.syllabusMaxPages} pages. Rendered to images in your browser — never stored or committed.
+            1 PDF, max {Math.round(UPLOAD_LIMITS.syllabusMaxFileBytes / (1024 * 1024))} MB / {UPLOAD_LIMITS.syllabusMaxPages} pages.
           </p>
 
-          <label className={`upload-zone ${!config.uploadsEnabled ? "disabled" : ""}`}>
-            <FileUp size={20} className="upload-icon" />
+          <label
+            className={`upload-zone ${!config.uploadsEnabled || Boolean(extractingKind) || preparingSyllabus ? "disabled" : ""}`}
+          >
+            <FileUp size={20} className="upload-icon" aria-hidden="true" />
             <span style={{ fontWeight: 600, fontSize: "0.9rem" }}>Choose Syllabus PDF</span>
             <span className="muted-note">Processed in memory only</span>
             <input
@@ -1372,111 +1985,160 @@ export function StudyPlannerApp() {
               type="file"
               accept="application/pdf"
               hidden
-              disabled={!config.uploadsEnabled || Boolean(busyMessage)}
+              disabled={!config.uploadsEnabled || Boolean(extractingKind) || preparingSyllabus}
               onChange={(e) => handleSyllabusUpload(e.target.files?.[0])}
             />
           </label>
-          <p className="muted-note" style={{ margin: "8px 0 0" }}>
+          {preparingSyllabus ? (
+            <div className="muted-note" style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 8 }}>
+              <Loader2 size={13} className="spin" aria-hidden="true" />
+              Preparing syllabus PDF pages in browser...
+            </div>
+          ) : null}
+          <p className="privacy-note">
             Uploaded files are sent to Google&apos;s Gemini API for processing and are not stored by this app. On the free tier, submitted files and responses may be used to improve Google products and read by human reviewers — avoid sensitive or personal data.
           </p>
 
           {syllabusPages.length > 0 ? (
-            <div className="thumbs-grid" style={{ marginTop: 12 }}>
-              {syllabusPages.map((pg) => (
-                <div className="thumb-card" key={pg.pageNumber}>
-                  <div
-                    className="thumb-img-wrap"
-                    onClick={() =>
-                      setPreview({
-                        title: `Syllabus — Page ${pg.pageNumber}`,
-                        dataUrl: pg.dataUrl,
-                      })
-                    }
-                  >
-                    <img src={pg.dataUrl} alt={`Syllabus page ${pg.pageNumber}`} />
-                  </div>
-                  <div className="thumb-controls">
-                    <button
-                      type="button"
-                      className="btn btn-ghost btn-sm"
-                      onClick={() => handleRotateSyllabusPage(pg.pageNumber, -90)}
-                      title="Rotate left 90°"
-                    >
-                      <RotateCcw size={14} />
-                    </button>
-                    <span className="muted-note">p.{pg.pageNumber}</span>
-                    <button
-                      type="button"
-                      className="btn btn-ghost btn-sm"
-                      onClick={() => handleRotateSyllabusPage(pg.pageNumber, 90)}
-                      title="Rotate right 90°"
-                    >
-                      <RotateCw size={14} />
-                    </button>
-                  </div>
-                  <div className="thumb-meta">
-                    <span>
-                      {pg.extracted ? (
-                        pg.unitsFound === 0 ? (
-                          <span className="status-muted">No units</span>
-                        ) : (
-                          <span className="status-ok">Extracted</span>
-                        )
-                      ) : inFlightSyllabusPage === pg.pageNumber ? (
-                        <span className="status-muted">Extracting…</span>
-                      ) : pg.skipped ? (
-                        <span className="status-muted">Skipped</span>
-                      ) : pg.error ? (
-                        <span className="status-err" title={pg.error}>
-                          Error
-                        </span>
-                      ) : (
-                        "Pending"
-                      )}
-                    </span>
-                    {!pg.extracted && inFlightSyllabusPage !== pg.pageNumber ? (
+            <div style={{ marginTop: 12 }}>
+              <button
+                type="button"
+                className="collapse-toggle"
+                aria-expanded={showSyllabusThumbs}
+                onClick={() => setShowSyllabusThumbs((v) => !v)}
+              >
+                {showSyllabusThumbs ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
+                {showSyllabusThumbs
+                  ? `Hide syllabus pages (${syllabusPages.length})`
+                  : `Show syllabus pages (${syllabusPages.length}) — rotate / skip`}
+              </button>
+
+              {showSyllabusThumbs ? (
+                <div className="thumbs-grid">
+                  {syllabusPages.map((pg) => (
+                    <div className="thumb-card" key={pg.pageNumber}>
                       <button
                         type="button"
-                        className="btn btn-ghost btn-sm"
-                        style={{ padding: "1px 6px", fontSize: "0.72rem" }}
-                        onClick={() => handleToggleSkipSyllabusPage(pg.pageNumber)}
+                        className="thumb-img-wrap"
+                        aria-label={`Preview syllabus page ${pg.pageNumber}`}
+                        onClick={() =>
+                          setPreview({
+                            title: `Syllabus — Page ${pg.pageNumber}`,
+                            dataUrl: pg.dataUrl,
+                          })
+                        }
                       >
-                        {pg.skipped ? "Unskip" : "Skip"}
+                        <img src={pg.dataUrl} alt={`Syllabus page ${pg.pageNumber}`} />
                       </button>
-                    ) : null}
-                  </div>
+                      <div className="thumb-controls">
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          onClick={() => handleRotateSyllabusPage(pg.pageNumber, -90)}
+                          title="Rotate left 90°"
+                          aria-label={`Rotate syllabus page ${pg.pageNumber} left`}
+                        >
+                          <RotateCcw size={14} aria-hidden="true" />
+                        </button>
+                        <span className="muted-note">p.{pg.pageNumber}</span>
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          onClick={() => handleRotateSyllabusPage(pg.pageNumber, 90)}
+                          title="Rotate right 90°"
+                          aria-label={`Rotate syllabus page ${pg.pageNumber} right`}
+                        >
+                          <RotateCw size={14} aria-hidden="true" />
+                        </button>
+                      </div>
+                      <div className="thumb-meta">
+                        <span>
+                          {pg.extracted ? (
+                            pg.unitsFound === 0 ? (
+                              <span className="status-muted">No units</span>
+                            ) : (
+                              <span className="status-ok">Extracted</span>
+                            )
+                          ) : inFlightSyllabusPage === pg.pageNumber ? (
+                            <span className="status-muted">Extracting…</span>
+                          ) : pg.skipped ? (
+                            <span className="status-muted">Skipped</span>
+                          ) : pg.error ? (
+                            <span className="status-err" title={pg.error}>
+                              Error
+                            </span>
+                          ) : (
+                            "Pending"
+                          )}
+                        </span>
+                        {!pg.extracted && inFlightSyllabusPage !== pg.pageNumber ? (
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-sm"
+                            style={{ padding: "1px 6px", fontSize: "0.72rem" }}
+                            onClick={() => handleToggleSkipSyllabusPage(pg.pageNumber)}
+                          >
+                            {pg.skipped ? "Unskip" : "Skip"}
+                          </button>
+                        ) : null}
+                      </div>
+                    </div>
+                  ))}
                 </div>
-              ))}
+              ) : null}
             </div>
           ) : null}
         </section>
 
-        {/* Past Papers Card */}
-        <section className="card">
+        {/* Step 2: Papers Card */}
+        <section className="card" ref={papersRef}>
           <div className="card-header">
-            <h2>2. Past Papers</h2>
+            <h2>
+              <span className="step-badge step-badge-2">2</span>
+              Papers
+            </h2>
             {pendingPaperPages > 0 ? (
-              <button
-                type="button"
-                className="btn btn-primary btn-sm"
-                disabled={uploadsBlocked || Boolean(busyMessage)}
-                onClick={() => handleExtractAllPapers(false)}
-              >
-                {extractedPaperPages > 0
-                  ? `Resume ${pendingPaperPages} pending`
-                  : `Extract ${pendingPaperPages} ${pendingPaperPages === 1 ? "page" : "pages"}`}
-              </button>
+              papersQueued && extractingKind === "syllabus" ? (
+                <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+                  <span className="badge badge-accent" role="status" aria-live="polite" style={{ padding: "5px 10px" }}>
+                    <Clock size={13} aria-hidden="true" /> Waiting for syllabus
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => {
+                      papersQueuedRef.current = false;
+                      setPapersQueued(false);
+                    }}
+                  >
+                    Cancel queue
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={uploadsBlocked || extractingKind === "papers" || extractingKind === "tagging" || preparingPapers}
+                  onClick={() => handleExtractAllPapers(false)}
+                >
+                  {extractedPaperPages > 0
+                    ? `Resume ${pendingPaperPages} pending`
+                    : `Extract ${pendingPaperPages} ${pendingPaperPages === 1 ? "page" : "pages"}`}
+                </button>
+              )
             ) : null}
           </div>
           <p className="card-desc">
-            Max {UPLOAD_LIMITS.maxPapers} papers, {UPLOAD_LIMITS.maxTotalPaperPages} total pages, PDF/JPG/PNG/WebP. Rotate any sideways photo before extraction.
+            Max {UPLOAD_LIMITS.maxPapers} papers, {UPLOAD_LIMITS.maxTotalPaperPages} total pages (PDF, JPG, PNG, WebP).
           </p>
 
-          <label className={`upload-zone ${!config.uploadsEnabled ? "disabled" : ""}`}>
-            <FileUp size={20} className="upload-icon" />
+          <label
+            className={`upload-zone ${!config.uploadsEnabled || extractingKind === "papers" || preparingPapers ? "disabled" : ""}`}
+          >
+            <FileUp size={20} className="upload-icon" aria-hidden="true" />
             <span style={{ fontWeight: 600, fontSize: "0.9rem" }}>Add Past Papers (PDFs or photos)</span>
             <span className="muted-note">
-              Each PDF becomes its own paper; for multiple photos, we&apos;ll ask how to group them
+              Each PDF is its own paper; for multiple photos, choose how to group them
             </span>
             <input
               ref={paperInputRef}
@@ -1484,166 +2146,383 @@ export function StudyPlannerApp() {
               accept="application/pdf,image/jpeg,image/png,image/webp"
               multiple
               hidden
-              disabled={!config.uploadsEnabled || Boolean(busyMessage)}
+              disabled={!config.uploadsEnabled || extractingKind === "papers" || preparingPapers}
               onChange={(e) => handlePaperFilesUpload(e.target.files)}
             />
           </label>
-          <p className="muted-note" style={{ margin: "8px 0 0" }}>
+          {preparingPapers ? (
+            <div className="muted-note" style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 8 }}>
+              <Loader2 size={13} className="spin" aria-hidden="true" />
+              Preparing past-paper pages in browser...
+            </div>
+          ) : null}
+          {papersQueued && extractingKind === "syllabus" ? (
+            <div className="banner banner-info" role="status" aria-live="polite" style={{ marginTop: 10, marginBottom: 0 }}>
+              <Clock size={16} style={{ flexShrink: 0, marginTop: 2 }} aria-hidden="true" />
+              <div>
+                <strong>Waiting for syllabus.</strong> Paper extraction will start automatically once syllabus extraction finishes, keeping one request at a time and normal rate-limit pacing.
+              </div>
+            </div>
+          ) : null}
+          {queuedBlockedReason && !extractingKind && pendingPaperPages > 0 ? (
+            <div className="banner banner-warn" role="alert" style={{ marginTop: 10, marginBottom: 0 }}>
+              <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: 2 }} aria-hidden="true" />
+              <div style={{ flex: 1 }}>
+                <div>
+                  {formatQueuedBlockedMessage({
+                    reason: queuedBlockedReason,
+                    failedCount: queuedBlockedFailedCount,
+                    hasExtractedSyllabus: Boolean(syllabus && syllabus.units.length > 0),
+                  })}
+                </div>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 8 }}>
+                  {queuedBlockedReason !== "quota" && pendingSyllabusPages > 0 ? (
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      disabled={uploadsBlocked || preparingSyllabus}
+                      onClick={() =>
+                        handleExtractSyllabus(failedSyllabusPages.length > 0, { requeuePapers: true })
+                      }
+                    >
+                      Retry syllabus
+                    </button>
+                  ) : null}
+                  {syllabus && syllabus.units.length > 0 ? (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={uploadsBlocked || preparingPapers}
+                      onClick={() => handleExtractAllPapers(false)}
+                    >
+                      Use extracted syllabus ({syllabus.units.length}{" "}
+                      {syllabus.units.length === 1 ? "unit" : "units"})
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={uploadsBlocked || preparingPapers}
+                    onClick={() => handleExtractAllPapers(false, { ignoreSyllabus: true })}
+                  >
+                    Continue without topic tags
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => {
+                      setQueuedBlockedReason(null);
+                      setQueuedBlockedFailedCount(0);
+                    }}
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              </div>
+            </div>
+          ) : null}
+          <p className="privacy-note">
             Uploaded files are sent to Google&apos;s Gemini API for processing and are not stored by this app. On the free tier, submitted files and responses may be used to improve Google products and read by human reviewers — avoid sensitive or personal data.
           </p>
         </section>
       </div>
 
-      {/* Uploaded Papers List with Rotate Controls & Mid-term/Term-end label */}
+      {/* Uploaded Papers List (Thumbnails collapsed by default) */}
       {papers.length > 0 ? (
         <section className="card">
           <div className="card-header">
-            <h2>Uploaded Papers ({papers.length})</h2>
+            <h2>Uploaded papers ({papers.length})</h2>
+            <span className="muted-note">
+              {totalPaperPages} / {UPLOAD_LIMITS.maxTotalPaperPages} pages
+            </span>
           </div>
-          {papers.map((paper) => (
-            <div className="paper-block" key={paper.id}>
-              <div className="paper-top">
-                <input
-                  className="input"
-                  style={{ flex: 1, minWidth: 200, fontWeight: 600 }}
-                  value={paper.label}
-                  onChange={(e) => handleUpdatePaperMeta(paper.id, { label: e.target.value })}
-                  aria-label="Paper label"
-                />
-                <div className="segmented" aria-label={`Paper type for ${paper.label}`}>
+          {papers.map((paper) => {
+            const isExpanded = expandedPaperThumbs.has(paper.id);
+            const paperDone = paper.pages.filter((pg) => pg.extracted).length;
+            const paperFailed = paper.pages.filter((pg) => !pg.extracted && !pg.skipped && Boolean(pg.error)).length;
+            const paperSkipped = paper.pages.filter((pg) => pg.skipped).length;
+
+            return (
+              <div className="paper-block" key={paper.id}>
+                <div className="paper-top">
+                  <input
+                    className="input"
+                    style={{ flex: 1, minWidth: 180, fontWeight: 600 }}
+                    value={paper.label}
+                    onChange={(e) => handleUpdatePaperMeta(paper.id, { label: e.target.value })}
+                    aria-label="Paper label"
+                  />
+                  <div className="segmented" role="group" aria-label={`Paper type for ${paper.label}`}>
+                    <button
+                      type="button"
+                      className={paper.paperType === "mid-term" ? "active" : ""}
+                      aria-pressed={paper.paperType === "mid-term"}
+                      onClick={() => handleUpdatePaperMeta(paper.id, { paperType: "mid-term" })}
+                    >
+                      Mid-term
+                    </button>
+                    <button
+                      type="button"
+                      className={paper.paperType === "term-end" ? "active" : ""}
+                      aria-pressed={paper.paperType === "term-end"}
+                      onClick={() => handleUpdatePaperMeta(paper.id, { paperType: "term-end" })}
+                    >
+                      Term-end
+                    </button>
+                  </div>
                   <button
                     type="button"
-                    className={paper.paperType === "mid-term" ? "active" : ""}
-                    onClick={() => handleUpdatePaperMeta(paper.id, { paperType: "mid-term" })}
+                    className="btn btn-danger btn-sm"
+                    disabled={extractingKind === "papers"}
+                    onClick={() => handleDeletePaper(paper.id)}
                   >
-                    Mid-term
-                  </button>
-                  <button
-                    type="button"
-                    className={paper.paperType === "term-end" ? "active" : ""}
-                    onClick={() => handleUpdatePaperMeta(paper.id, { paperType: "term-end" })}
-                  >
-                    Term-end
+                    <Trash2 size={13} aria-hidden="true" /> Remove
                   </button>
                 </div>
-                <button
-                  type="button"
-                  className="btn btn-danger btn-sm"
-                  onClick={() => handleDeletePaper(paper.id)}
-                >
-                  <Trash2 size={13} /> Remove paper
-                </button>
-              </div>
 
-              <div className="thumbs-grid">
-                {paper.pages.map((pg) => (
-                  <div className="thumb-card" key={`${paper.id}-${pg.pageNumber}`}>
-                    <div
-                      className="thumb-img-wrap"
-                      onClick={() =>
-                        setPreview({
-                          title: `${paper.label} — Page ${pg.pageNumber}`,
-                          subtitle: pg.fileName,
-                          dataUrl: pg.dataUrl,
-                        })
-                      }
-                    >
-                      <img src={pg.dataUrl} alt={`${paper.label} page ${pg.pageNumber}`} />
-                    </div>
-                    <div className="thumb-controls">
-                      <button
-                        type="button"
-                        className="btn btn-ghost btn-sm"
-                        disabled={Boolean(busyMessage)}
-                        onClick={() => handleRotatePaperPage(paper.id, pg.pageNumber, -90)}
-                        title="Rotate left 90°"
-                      >
-                        <RotateCcw size={14} />
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-ghost btn-sm"
-                        disabled={Boolean(busyMessage)}
-                        onClick={() => handleRotatePaperPage(paper.id, pg.pageNumber, 90)}
-                        title="Rotate right 90°"
-                      >
-                        <RotateCw size={14} />
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-ghost btn-sm"
-                        disabled={Boolean(busyMessage)}
-                        onClick={() => handleRemovePaperPage(paper.id, pg.pageNumber)}
-                        title="Remove page"
-                      >
-                        <Trash2 size={14} />
-                      </button>
-                    </div>
-                    <div className="thumb-meta">
-                      <span>
-                        p.{pg.pageNumber} ·{" "}
-                        {pg.extracted ? (
-                          <span className="status-ok">Extracted</span>
-                        ) : inFlightPaperPage?.paperId === paper.id &&
-                          inFlightPaperPage?.pageNumber === pg.pageNumber ? (
-                          <span className="status-muted">Extracting…</span>
-                        ) : pg.skipped ? (
-                          <span className="status-muted">Skipped</span>
-                        ) : pg.error ? (
-                          <span className="status-err" title={pg.error}>
-                            Error
-                          </span>
-                        ) : (
-                          "Pending"
-                        )}
-                      </span>
-                      {!pg.extracted &&
-                      !(
-                        inFlightPaperPage?.paperId === paper.id &&
-                        inFlightPaperPage?.pageNumber === pg.pageNumber
-                      ) ? (
+                {paper.detectedPaperType &&
+                paper.detectedPaperType !== paper.paperType &&
+                !paper.headerMismatchDismissed ? (
+                  <div className="banner banner-warn" role="alert" style={{ marginTop: 10, marginBottom: 0 }}>
+                    <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: 2 }} aria-hidden="true" />
+                    <div style={{ flex: 1 }}>
+                      <div>
+                        <strong>Exam type mismatch:</strong> The extracted page header
+                        {paper.detectedHeaderText ? ` ("${paper.detectedHeaderText}")` : ""} looks like a{" "}
+                        <strong>{paper.detectedPaperType === "term-end" ? "Term-end" : "Mid-term"}</strong> paper, but this paper is labelled{" "}
+                        <strong>{paper.paperType === "term-end" ? "Term-end" : "Mid-term"}</strong>.
+                      </div>
+                      <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 8 }}>
                         <button
                           type="button"
-                          className="btn btn-ghost btn-sm"
-                          style={{ padding: "1px 6px", fontSize: "0.72rem" }}
-                          onClick={() => handleToggleSkipPaperPage(paper.id, pg.pageNumber)}
+                          className="btn btn-primary btn-sm"
+                          onClick={() =>
+                            handleUpdatePaperMeta(paper.id, {
+                              paperType: paper.detectedPaperType as PaperType,
+                            })
+                          }
                         >
-                          {pg.skipped ? "Unskip" : "Skip"}
+                          Switch to {paper.detectedPaperType === "term-end" ? "Term-end" : "Mid-term"}
                         </button>
-                      ) : null}
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() => handleDismissHeaderMismatch(paper.id)}
+                        >
+                          Keep as {paper.paperType === "term-end" ? "Term-end" : "Mid-term"}
+                        </button>
+                      </div>
                     </div>
                   </div>
-                ))}
+                ) : null}
+
+                <div className="paper-meta-row">
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
+                    <span className="badge badge-neutral">
+                      {paperDone}/{paper.pages.length} extracted
+                    </span>
+                    {paperFailed > 0 ? <span className="badge badge-warn">{paperFailed} failed</span> : null}
+                    {paperSkipped > 0 ? <span className="badge badge-neutral">{paperSkipped} skipped</span> : null}
+                  </div>
+                  <button
+                    type="button"
+                    className="collapse-toggle"
+                    aria-expanded={isExpanded}
+                    onClick={() => togglePaperThumbs(paper.id)}
+                  >
+                    {isExpanded ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
+                    {isExpanded
+                      ? "Hide pages"
+                      : `Show pages (${paper.pages.length}) — rotate / skip`}
+                  </button>
+                </div>
+
+                {isExpanded ? (
+                  <div className="thumbs-grid">
+                    {paper.pages.map((pg) => (
+                      <div className="thumb-card" key={`${paper.id}-${pg.pageNumber}`}>
+                        <button
+                          type="button"
+                          className="thumb-img-wrap"
+                          aria-label={`Preview ${paper.label} page ${pg.pageNumber}`}
+                          onClick={() =>
+                            setPreview({
+                              title: `${paper.label} — Page ${pg.pageNumber}`,
+                              subtitle: pg.fileName,
+                              dataUrl: pg.dataUrl,
+                            })
+                          }
+                        >
+                          <img src={pg.dataUrl} alt={`${paper.label} page ${pg.pageNumber}`} />
+                        </button>
+                        <div className="thumb-controls">
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-sm"
+                            disabled={extractingKind === "papers" || preparingPapers}
+                            onClick={() => handleRotatePaperPage(paper.id, pg.pageNumber, -90)}
+                            title="Rotate left 90°"
+                            aria-label={`Rotate ${paper.label} page ${pg.pageNumber} left`}
+                          >
+                            <RotateCcw size={14} aria-hidden="true" />
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-sm"
+                            disabled={extractingKind === "papers" || preparingPapers}
+                            onClick={() => handleRotatePaperPage(paper.id, pg.pageNumber, 90)}
+                            title="Rotate right 90°"
+                            aria-label={`Rotate ${paper.label} page ${pg.pageNumber} right`}
+                          >
+                            <RotateCw size={14} aria-hidden="true" />
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-sm"
+                            disabled={extractingKind === "papers" || preparingPapers}
+                            onClick={() => handleRemovePaperPage(paper.id, pg.pageNumber)}
+                            title="Remove page"
+                            aria-label={`Remove ${paper.label} page ${pg.pageNumber}`}
+                          >
+                            <Trash2 size={14} aria-hidden="true" />
+                          </button>
+                        </div>
+                        <div className="thumb-meta">
+                          <span>
+                            p.{pg.pageNumber} ·{" "}
+                            {pg.extracted ? (
+                              <span className="status-ok">Extracted</span>
+                            ) : inFlightPaperPage?.paperId === paper.id &&
+                              inFlightPaperPage?.pageNumber === pg.pageNumber ? (
+                              <span className="status-muted">Extracting…</span>
+                            ) : pg.skipped ? (
+                              <span className="status-muted">Skipped</span>
+                            ) : pg.error ? (
+                              <span className="status-err" title={pg.error}>
+                                Error
+                              </span>
+                            ) : (
+                              "Pending"
+                            )}
+                          </span>
+                          {!pg.extracted &&
+                          !(
+                            inFlightPaperPage?.paperId === paper.id &&
+                            inFlightPaperPage?.pageNumber === pg.pageNumber
+                          ) ? (
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-sm"
+                              style={{ padding: "1px 6px", fontSize: "0.72rem" }}
+                              onClick={() => handleToggleSkipPaperPage(paper.id, pg.pageNumber)}
+                            >
+                              {pg.skipped ? "Unskip" : "Skip"}
+                            </button>
+                          ) : null}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
               </div>
-            </div>
-          ))}
+            );
+          })}
         </section>
       ) : null}
 
-      {/* Main Results Workspace */}
+      {/* Step 3: Study Map */}
       <section className="card" ref={resultsRef}>
-        <div className="tabs" role="tablist">
+        <div className="card-header" style={{ marginBottom: 8 }}>
+          <h2>
+            <span className="step-badge step-badge-3">3</span>
+            Study map
+          </h2>
+        </div>
+        <p className="study-map-summary" role="status" aria-live="polite">
+          {formatStudyMapSummary({
+            examMode,
+            sourceMode: rankingResult.sourceMode,
+            totalPapersInScope: rankingResult.totalPapersInScope,
+            midTermPaperCount,
+            termEndPaperCount,
+          })}
+        </p>
+
+        {untaggedQuestions.length > 0 ? (
+          <div className="banner banner-warn" role="status" style={{ marginBottom: 14 }}>
+            <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: 2 }} aria-hidden="true" />
+            <div style={{ flex: 1 }}>
+              {hasReadySyllabus ? (
+                <>
+                  <strong>
+                    {untaggedQuestions.length}{" "}
+                    {untaggedQuestions.length === 1 ? "question was" : "questions were"} extracted without a syllabus.
+                  </strong>{" "}
+                  Your syllabus is ready — tag {untaggedQuestions.length === 1 ? "it" : "them"} with units and topics now (text only, no re-upload needed).
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 8 }}>
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      disabled={uploadsBlocked || Boolean(extractingKind)}
+                      onClick={() => handleTagUntaggedQuestions()}
+                    >
+                      Tag {untaggedQuestions.length}{" "}
+                      {untaggedQuestions.length === 1 ? "question" : "questions"}
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <strong>
+                    {untaggedQuestions.length}{" "}
+                    {untaggedQuestions.length === 1 ? "question was" : "questions were"} extracted without a syllabus.
+                  </strong>{" "}
+                  Unit and topic tags are missing. Upload and extract your syllabus in Step 1 to tag them.
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 8 }}>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() =>
+                        syllabusRef.current?.scrollIntoView({ behavior: "smooth", block: "start" })
+                      }
+                    >
+                      Go to Syllabus
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+        ) : null}
+
+        <div className="tabs" role="tablist" aria-label="Study map views">
           <button
             type="button"
+            role="tab"
+            aria-selected={activeTab === "rankings"}
             className={activeTab === "rankings" ? "active" : ""}
             onClick={() => setActiveTab("rankings")}
           >
-            Ranked Topics ({rankingResult.topics.length})
+            Ranked topics ({rankingResult.topics.length})
           </button>
           <button
             type="button"
+            role="tab"
+            aria-selected={activeTab === "questions"}
             className={activeTab === "questions" ? "active" : ""}
             onClick={() => setActiveTab("questions")}
           >
-            Questions Editor ({questions.length})
+            Questions ({questions.length})
             {unclearCount > 0 ? <span className="badge badge-warn">{unclearCount}</span> : null}
           </button>
           <button
             type="button"
+            role="tab"
+            aria-selected={activeTab === "syllabus"}
             className={activeTab === "syllabus" ? "active" : ""}
             onClick={() => setActiveTab("syllabus")}
           >
-            Syllabus & Coverage ({syllabus?.units.length ?? 0} units)
+            Syllabus ({syllabus?.units.length ?? 0} units)
           </button>
         </div>
 
@@ -1658,10 +2537,14 @@ export function StudyPlannerApp() {
               skippedPaperPages: skippedPaperCount,
               failedSyllabusPages: failedSyllabusPages.length,
               skippedSyllabusPages: skippedSyllabusCount,
+              hasExtractedSyllabus: hasReadySyllabus,
             }}
+            hasReadySyllabus={hasReadySyllabus}
+            taggingDisabled={uploadsBlocked || Boolean(extractingKind)}
             onChangeSortBy={setSortBy}
             onToggleIncludeMidTermInTermEnd={setIncludeMidTermInTermEnd}
             onJumpToQuestion={handleJumpToQuestion}
+            onAssignUnassignedTopics={(qs) => void handleTagUntaggedQuestions(qs)}
           />
         ) : activeTab === "questions" ? (
           <QuestionsEditor
@@ -1670,7 +2553,16 @@ export function StudyPlannerApp() {
             syllabus={syllabus}
             highlightedQuestionId={highlightedQuestionId}
             onUpdateQuestion={(id, patch) =>
-              setQuestions((prev) => prev.map((q) => (q.id === id ? { ...q, ...patch } : q)))
+              setQuestions((prev) =>
+                prev.map((q) => {
+                  if (q.id !== id) return q;
+                  const next = { ...q, ...patch };
+                  if (next.unit !== null && Boolean(next.topic?.trim())) {
+                    next.extractedWithoutSyllabus = false;
+                  }
+                  return next;
+                }),
+              )
             }
             onDeleteQuestion={(id) => setQuestions((prev) => prev.filter((q) => q.id !== id))}
             onAddManualQuestion={handleAddManualQuestion}
@@ -1683,94 +2575,402 @@ export function StudyPlannerApp() {
             coveredTopicKeys={coveredTopicKeys}
             onToggleTopic={handleToggleTopic}
             onToggleUnit={handleToggleUnit}
-            onChangeSyllabus={setSyllabus}
+            onChangeSyllabus={(next) => updateSyllabus(next)}
             onRenameTopic={handleRenameTopic}
             onMergeTopics={handleMergeTopics}
           />
         ) : (
           <div className="empty-state">
-            Upload and extract a syllabus PDF, or click <strong>Try sample</strong> to inspect the Units & covered-topic checkboxes.
+            Upload and extract a syllabus PDF in Step 1, or click <strong>Try sample</strong> above.
           </div>
         )}
       </section>
 
+      {/* Token & Cost Details (collapsed by default) */}
+      <details className="session-details">
+        <summary>
+          <span>Session details &amp; token usage</span>
+          <span className="muted-note">
+            {usage.totalTokens.toLocaleString()} tokens · {formatUsd(estimateCostUsd(usage, config.provider), config.provider)}
+          </span>
+        </summary>
+        <div className="session-details-body">
+          <span>
+            <strong>Model:</strong> {config.modelLabel}
+          </span>
+          <span>
+            <strong>Input tokens:</strong> {usage.inputTokens.toLocaleString()}
+          </span>
+          <span>
+            <strong>Output tokens:</strong> {usage.outputTokens.toLocaleString()}
+          </span>
+          <span>
+            <strong>Total tokens:</strong> {usage.totalTokens.toLocaleString()}
+          </span>
+          <span>
+            <strong>Est. cost:</strong> {formatUsd(estimateCostUsd(usage, config.provider), config.provider)}
+          </span>
+        </div>
+      </details>
+
       <div className="footer-note">
-        No database, login, or S3 storage yet. Uploaded files stay in browser memory only during extraction and are never stored or committed.
+        No database, login, or file storage. Uploaded files stay in browser memory during extraction and are never stored by this app.
       </div>
 
-      {pendingUpload ? (
-        <div
-          className="modal-backdrop"
-          onClick={() => setPendingUpload(null)}
-          role="dialog"
-          aria-modal="true"
-          aria-label="How should these images be grouped?"
-        >
-          <div className="modal-box" style={{ maxWidth: 520 }} onClick={(e) => e.stopPropagation()}>
-            <div className="modal-header">
-              <strong>Pages of one paper, or separate papers?</strong>
-              <button
-                type="button"
-                className="btn btn-ghost btn-sm"
+      {pendingUpload
+        ? (() => {
+            const hasMultipleImages = pendingUpload.images.length >= 2;
+            const imagesAreCombined = hasMultipleImages && pendingUpload.imageGrouping === "combined";
+            const missingPdfCount = pendingUpload.pdfTypes.filter((t) => t === null).length;
+            const missingImageCount = imagesAreCombined
+              ? pendingUpload.combinedImageType === null
+                ? 1
+                : 0
+              : pendingUpload.imageTypes.filter((t) => t === null).length;
+            const missingCount = missingPdfCount + missingImageCount;
+            const totalRows =
+              pendingUpload.pdfs.length +
+              (imagesAreCombined ? 1 : pendingUpload.images.length);
+
+            const setAllTypes = (type: PaperType) => {
+              setPendingUpload((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      pdfTypes: prev.pdfs.map(() => type),
+                      imageTypes: prev.images.map(() => type),
+                      combinedImageType: type,
+                    }
+                  : prev,
+              );
+            };
+
+            return (
+              <div
+                className="modal-backdrop"
                 onClick={() => setPendingUpload(null)}
-                aria-label="Cancel upload"
+                role="dialog"
+                aria-modal="true"
+                aria-label="Choose exam type for past papers"
               >
-                <X size={18} />
-              </button>
-            </div>
-            <div style={{ padding: 18 }}>
-              <p className="modal-copy">
-                You selected <strong>{pendingUpload.images.length} images</strong>
-                {pendingUpload.pdfs.length > 0
-                  ? ` (plus ${pendingUpload.pdfs.length} ${pendingUpload.pdfs.length === 1 ? "PDF, which will be its own paper" : "PDFs, each its own paper"})`
-                  : ""}
-                . How should the images be added?
-              </p>
-              <ul className="modal-file-list">
-                {pendingUpload.images.map((img) => (
-                  <li key={img.name}>{img.name}</li>
-                ))}
-              </ul>
-              <div style={{ display: "flex", flexWrap: "wrap", gap: 10 }}>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  style={{ flex: 1, minWidth: 190 }}
-                  onClick={async () => {
-                    const pending = pendingUpload;
-                    setPendingUpload(null);
-                    await processPaperSelection({
-                      pdfs: pending.pdfs,
-                      images: pending.images,
-                      imageGrouping: "combined",
-                      initialSkipped: pending.initialSkipped,
-                    });
-                  }}
+                <div
+                  className="modal-box"
+                  style={{ maxWidth: 600 }}
+                  onClick={(e) => e.stopPropagation()}
                 >
-                  Pages of one paper
-                </button>
-                <button
-                  type="button"
-                  className="btn"
-                  style={{ flex: 1, minWidth: 190 }}
-                  onClick={async () => {
-                    const pending = pendingUpload;
-                    setPendingUpload(null);
-                    await processPaperSelection({
-                      pdfs: pending.pdfs,
-                      images: pending.images,
-                      imageGrouping: "separate",
-                      initialSkipped: pending.initialSkipped,
-                    });
-                  }}
-                >
-                  Separate papers
-                </button>
+                  <div className="modal-header">
+                    <strong>
+                      {hasMultipleImages
+                        ? "Group photos & choose exam type"
+                        : "Choose Mid-term or Term-end"}
+                    </strong>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => setPendingUpload(null)}
+                      aria-label="Cancel upload"
+                    >
+                      <X size={18} />
+                    </button>
+                  </div>
+                  <div style={{ padding: 18, overflowY: "auto" }}>
+                    <p className="modal-copy">
+                      Confirm whether each paper is <strong>Mid-term</strong> or{" "}
+                      <strong>Term-end</strong> before adding. Filenames with{" "}
+                      <code>FAT</code>, <code>TEE</code>, <code>TermEnd</code>, <code>Final</code>,{" "}
+                      <code>Mid</code>, or <code>CAT</code> are pre-selected — others need your choice.
+                    </p>
+
+                    {hasMultipleImages ? (
+                      <div
+                        style={{
+                          padding: "10px 12px",
+                          borderRadius: 8,
+                          background: "var(--surface-subtle)",
+                          border: "1px solid var(--border)",
+                          marginBottom: 12,
+                        }}
+                      >
+                        <div style={{ fontSize: "0.84rem", fontWeight: 600, marginBottom: 8 }}>
+                          You selected {pendingUpload.images.length} images — how should they be added?
+                        </div>
+                        <div className="segmented" role="group" aria-label="Image grouping">
+                          <button
+                            type="button"
+                            className={pendingUpload.imageGrouping === "combined" ? "active" : ""}
+                            aria-pressed={pendingUpload.imageGrouping === "combined"}
+                            onClick={() =>
+                              setPendingUpload((prev) =>
+                                prev ? { ...prev, imageGrouping: "combined" } : prev,
+                              )
+                            }
+                          >
+                            Pages of one paper
+                          </button>
+                          <button
+                            type="button"
+                            className={pendingUpload.imageGrouping === "separate" ? "active" : ""}
+                            aria-pressed={pendingUpload.imageGrouping === "separate"}
+                            onClick={() =>
+                              setPendingUpload((prev) =>
+                                prev ? { ...prev, imageGrouping: "separate" } : prev,
+                              )
+                            }
+                          >
+                            Separate papers
+                          </button>
+                        </div>
+                      </div>
+                    ) : null}
+
+                    <div className="upload-dialog-toolbar">
+                      <span className="muted-note">
+                        {totalRows} {totalRows === 1 ? "paper" : "papers"} to add
+                      </span>
+                      <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+                        <span className="muted-note">Set all:</span>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() => setAllTypes("mid-term")}
+                        >
+                          Mid-term
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() => setAllTypes("term-end")}
+                        >
+                          Term-end
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="upload-dialog-list">
+                      {pendingUpload.pdfs.map((pdf, idx) => {
+                        const chosen = pendingUpload.pdfTypes[idx] ?? null;
+                        const wasDetected = detectPaperTypeFromFilename(pdf.name) !== null;
+                        return (
+                          <div
+                            className={`upload-dialog-row ${chosen === null ? "needs-choice" : ""}`}
+                            key={`pdf-${pdf.name}-${idx}`}
+                          >
+                            <div className="upload-dialog-name">
+                              {pdf.name}
+                              <span className="upload-dialog-sub">
+                                PDF ·{" "}
+                                {chosen === null
+                                  ? "Choose Mid-term or Term-end"
+                                  : wasDetected
+                                    ? "Pre-selected from filename"
+                                    : "Selected"}
+                              </span>
+                            </div>
+                            <div
+                              className="segmented"
+                              role="group"
+                              aria-label={`Exam type for ${pdf.name}`}
+                            >
+                              <button
+                                type="button"
+                                className={chosen === "mid-term" ? "active" : ""}
+                                aria-pressed={chosen === "mid-term"}
+                                onClick={() =>
+                                  setPendingUpload((prev) => {
+                                    if (!prev) return prev;
+                                    const next = [...prev.pdfTypes];
+                                    next[idx] = "mid-term";
+                                    return { ...prev, pdfTypes: next };
+                                  })
+                                }
+                              >
+                                Mid-term
+                              </button>
+                              <button
+                                type="button"
+                                className={chosen === "term-end" ? "active" : ""}
+                                aria-pressed={chosen === "term-end"}
+                                onClick={() =>
+                                  setPendingUpload((prev) => {
+                                    if (!prev) return prev;
+                                    const next = [...prev.pdfTypes];
+                                    next[idx] = "term-end";
+                                    return { ...prev, pdfTypes: next };
+                                  })
+                                }
+                              >
+                                Term-end
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+
+                      {imagesAreCombined ? (
+                        <div
+                          className={`upload-dialog-row ${pendingUpload.combinedImageType === null ? "needs-choice" : ""}`}
+                        >
+                          <div className="upload-dialog-name">
+                            {pendingUpload.images.length} photos as one paper
+                            <span className="upload-dialog-sub">
+                              {pendingUpload.images.map((img) => img.name).join(", ")}
+                            </span>
+                            <span className="upload-dialog-sub">
+                              {pendingUpload.combinedImageType === null
+                                ? "Choose Mid-term or Term-end"
+                                : detectPaperTypeFromFilenames(
+                                      pendingUpload.images.map((img) => img.name),
+                                    ) !== null
+                                  ? "Pre-selected from filenames"
+                                  : "Selected"}
+                            </span>
+                          </div>
+                          <div
+                            className="segmented"
+                            role="group"
+                            aria-label="Exam type for combined photos"
+                          >
+                            <button
+                              type="button"
+                              className={pendingUpload.combinedImageType === "mid-term" ? "active" : ""}
+                              aria-pressed={pendingUpload.combinedImageType === "mid-term"}
+                              onClick={() =>
+                                setPendingUpload((prev) =>
+                                  prev ? { ...prev, combinedImageType: "mid-term" } : prev,
+                                )
+                              }
+                            >
+                              Mid-term
+                            </button>
+                            <button
+                              type="button"
+                              className={pendingUpload.combinedImageType === "term-end" ? "active" : ""}
+                              aria-pressed={pendingUpload.combinedImageType === "term-end"}
+                              onClick={() =>
+                                setPendingUpload((prev) =>
+                                  prev ? { ...prev, combinedImageType: "term-end" } : prev,
+                                )
+                              }
+                            >
+                              Term-end
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        pendingUpload.images.map((img, idx) => {
+                          const chosen = pendingUpload.imageTypes[idx] ?? null;
+                          const wasDetected = detectPaperTypeFromFilename(img.name) !== null;
+                          return (
+                            <div
+                              className={`upload-dialog-row ${chosen === null ? "needs-choice" : ""}`}
+                              key={`img-${img.name}-${idx}`}
+                            >
+                              <div className="upload-dialog-name">
+                                {img.name}
+                                <span className="upload-dialog-sub">
+                                  Image ·{" "}
+                                  {chosen === null
+                                    ? "Choose Mid-term or Term-end"
+                                    : wasDetected
+                                      ? "Pre-selected from filename"
+                                      : "Selected"}
+                                </span>
+                              </div>
+                              <div
+                                className="segmented"
+                                role="group"
+                                aria-label={`Exam type for ${img.name}`}
+                              >
+                                <button
+                                  type="button"
+                                  className={chosen === "mid-term" ? "active" : ""}
+                                  aria-pressed={chosen === "mid-term"}
+                                  onClick={() =>
+                                    setPendingUpload((prev) => {
+                                      if (!prev) return prev;
+                                      const next = [...prev.imageTypes];
+                                      next[idx] = "mid-term";
+                                      return { ...prev, imageTypes: next };
+                                    })
+                                  }
+                                >
+                                  Mid-term
+                                </button>
+                                <button
+                                  type="button"
+                                  className={chosen === "term-end" ? "active" : ""}
+                                  aria-pressed={chosen === "term-end"}
+                                  onClick={() =>
+                                    setPendingUpload((prev) => {
+                                      if (!prev) return prev;
+                                      const next = [...prev.imageTypes];
+                                      next[idx] = "term-end";
+                                      return { ...prev, imageTypes: next };
+                                    })
+                                  }
+                                >
+                                  Term-end
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
+
+                    {pendingUpload.initialSkipped.length > 0 ? (
+                      <div className="banner banner-warn" style={{ marginBottom: 12 }}>
+                        <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: 2 }} aria-hidden="true" />
+                        <div style={{ fontSize: "0.8rem" }}>
+                          <strong>{pendingUpload.initialSkipped.length} skipped:</strong>{" "}
+                          {pendingUpload.initialSkipped.map((s) => `${s.name} (${s.reason})`).join("; ")}
+                        </div>
+                      </div>
+                    ) : null}
+
+                    <div className="upload-dialog-footer">
+                      <span className="muted-note">
+                        {missingCount > 0
+                          ? `Select exam type for ${missingCount} remaining ${missingCount === 1 ? "item" : "items"}.`
+                          : "Ready to add. You can edit labels anytime."}
+                      </span>
+                      <div style={{ display: "flex", gap: 8 }}>
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() => setPendingUpload(null)}
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          disabled={missingCount > 0}
+                          onClick={async () => {
+                            const pending = pendingUpload;
+                            if (missingCount > 0) return;
+                            setPendingUpload(null);
+                            await processPaperSelection({
+                              pdfs: pending.pdfs,
+                              images: pending.images,
+                              imageGrouping: pending.imageGrouping,
+                              initialSkipped: pending.initialSkipped,
+                              pdfTypes: pending.pdfTypes as PaperType[],
+                              imageTypes: pending.imageTypes as PaperType[],
+                              combinedImageType: pending.combinedImageType,
+                            });
+                          }}
+                        >
+                          Add {totalRows === 1 ? "paper" : `${totalRows} papers`}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
               </div>
-            </div>
-          </div>
-        </div>
-      ) : null}
+            );
+          })()
+        : null}
 
       {preview ? (
         <PagePreviewModal

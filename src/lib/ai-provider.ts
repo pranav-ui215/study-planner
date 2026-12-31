@@ -2,6 +2,7 @@ import {
   extractPaperPageFromImage as extractPaperWithBedrock,
   extractSyllabusFromImage as extractSyllabusWithBedrock,
   getConfiguredModelId as getBedrockModelId,
+  tagQuestionsFromSyllabus as tagQuestionsWithBedrock,
 } from "./bedrock";
 import {
   ModelOverloadedError,
@@ -11,6 +12,7 @@ import {
   extractSyllabusWithGemini,
   getGeminiModelId,
   isGeminiConfigured,
+  tagQuestionsWithGemini,
 } from "./gemini";
 import type { Syllabus } from "./schemas";
 import type { ImageFormat } from "./security";
@@ -85,4 +87,16 @@ export async function extractPaperPageFromImage(params: {
     return { ...res, fallbackUsed: false, provider: "bedrock" as const };
   }
   return extractPaperPageWithGemini(params);
+}
+
+export async function tagQuestionsToSyllabus(params: {
+  questions: Array<{ id: string; text: string }>;
+  syllabus: Syllabus;
+  preferFallback?: boolean;
+}) {
+  if (getActiveProvider() === "bedrock") {
+    const res = await tagQuestionsWithBedrock(params);
+    return { ...res, fallbackUsed: false, provider: "bedrock" as const };
+  }
+  return tagQuestionsWithGemini(params);
 }

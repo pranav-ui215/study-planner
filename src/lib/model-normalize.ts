@@ -5,8 +5,10 @@ export const MAX_UNIT_TITLE_LENGTH = 120;
 export const MAX_SUBJECT_TITLE_LENGTH = 150;
 export const MAX_QUESTION_NUMBER_LENGTH = 40;
 export const MAX_EITHER_OR_LENGTH = 40;
+export const MAX_EITHER_OR_BRANCH_LENGTH = 20;
 export const MAX_QUESTION_TEXT_LENGTH = 2000;
 export const MAX_REASON_LENGTH = 300;
+export const MAX_EXAM_HEADER_LENGTH = 120;
 export const MAX_TOPICS_PER_UNIT = 60;
 export const MAX_UNITS_PER_PAGE = 30;
 export const MAX_QUESTIONS_PER_PAGE = 40;
@@ -241,6 +243,7 @@ export interface NormalizedPaperQuestion {
   text: string;
   marks: number | null;
   eitherOrGroup: string | null;
+  eitherOrBranch: string | null;
   unit: number | null;
   topic: string | null;
   status: "clear" | "unclear";
@@ -250,6 +253,10 @@ export interface NormalizedPaperQuestion {
 export function normalizePaperPageOutput(raw: unknown): {
   questions: NormalizedPaperQuestion[];
   pageWarnings: string[];
+  detectedExamType: "mid-term" | "term-end" | null;
+  detectedExamHeader: string | null;
+  trailingOrPending: boolean;
+  startsWithOr: boolean;
 } {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw new ModelOutputParseError(
@@ -335,6 +342,12 @@ export function normalizePaperPageOutput(raw: unknown): {
       if (res.shortened) addReason("Either/or group label was shortened — please review.");
     }
 
+    let eitherOrBranch: string | null = null;
+    if (eitherOrGroup && typeof q.eitherOrBranch === "string" && q.eitherOrBranch.trim()) {
+      const res = shortenText(q.eitherOrBranch, MAX_EITHER_OR_BRANCH_LENGTH);
+      eitherOrBranch = res.text.toUpperCase();
+    }
+
     let unit: number | null = null;
     if (q.unit !== null && q.unit !== undefined && q.unit !== "") {
       const parsed = Number(q.unit);
@@ -365,6 +378,7 @@ export function normalizePaperPageOutput(raw: unknown): {
       text: textRes.text,
       marks,
       eitherOrGroup,
+      eitherOrBranch,
       unit,
       topic,
       status,
@@ -372,5 +386,86 @@ export function normalizePaperPageOutput(raw: unknown): {
     });
   }
 
-  return { questions, pageWarnings };
+  let detectedExamType: "mid-term" | "term-end" | null = null;
+  if (typeof obj.detectedExamType === "string") {
+    const norm = obj.detectedExamType.trim().toLowerCase();
+    if (norm === "mid-term" || norm === "term-end") {
+      detectedExamType = norm;
+    }
+  }
+
+  let detectedExamHeader: string | null = null;
+  if (detectedExamType && typeof obj.detectedExamHeader === "string" && obj.detectedExamHeader.trim()) {
+    detectedExamHeader = shortenText(obj.detectedExamHeader, MAX_EXAM_HEADER_LENGTH).text;
+  }
+
+  const trailingOrPending = Boolean(obj.trailingOrPending);
+  const startsWithOr = Boolean(obj.startsWithOr);
+
+  return {
+    questions,
+    pageWarnings,
+    detectedExamType,
+    detectedExamHeader,
+    trailingOrPending,
+    startsWithOr,
+  };
+}
+
+export interface NormalizedQuestionTag {
+  id: string;
+  unit: number | null;
+  topic: string | null;
+  reason: string | null;
+}
+
+export function normalizeQuestionTagsOutput(
+  raw: unknown,
+  allowedIds: Set<string>,
+): NormalizedQuestionTag[] {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new ModelOutputParseError(
+      "Could not read topic tags from the model response. Please retry.",
+    );
+  }
+  const obj = raw as Record<string, unknown>;
+  if (!Array.isArray(obj.tags)) {
+    throw new ModelOutputParseError(
+      "Could not find topic tag entries in the model response. Please retry.",
+    );
+  }
+
+  const results: NormalizedQuestionTag[] = [];
+  const seen = new Set<string>();
+
+  for (const entry of obj.tags) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const t = entry as Record<string, unknown>;
+    const id = typeof t.id === "string" ? t.id.trim() : "";
+    if (!id || !allowedIds.has(id) || seen.has(id)) continue;
+    seen.add(id);
+
+    let unit: number | null = null;
+    if (t.unit !== null && t.unit !== undefined && t.unit !== "") {
+      const parsed = Number(t.unit);
+      if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 30) {
+        unit = parsed;
+      }
+    }
+
+    let topic: string | null = null;
+    if (typeof t.topic === "string" && t.topic.trim()) {
+      const pieces = splitLongTopicName(t.topic);
+      if (pieces.length > 0) topic = pieces[0].name;
+    }
+
+    let reason: string | null = null;
+    if (typeof t.reason === "string" && t.reason.trim()) {
+      reason = shortenText(t.reason, MAX_REASON_LENGTH).text;
+    }
+
+    results.push({ id, unit, topic, reason });
+  }
+
+  return results;
 }

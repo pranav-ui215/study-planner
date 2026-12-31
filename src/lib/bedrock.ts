@@ -4,7 +4,9 @@ import {
   type Tool,
 } from "@aws-sdk/client-bedrock-runtime";
 import {
+  MAX_EITHER_OR_BRANCH_LENGTH,
   MAX_EITHER_OR_LENGTH,
+  MAX_EXAM_HEADER_LENGTH,
   MAX_QUESTION_NUMBER_LENGTH,
   MAX_QUESTION_TEXT_LENGTH,
   MAX_REASON_LENGTH,
@@ -13,6 +15,7 @@ import {
   MAX_UNIT_TITLE_LENGTH,
   ModelOutputParseError,
   normalizePaperPageOutput,
+  normalizeQuestionTagsOutput,
   normalizeSyllabusOutput,
 } from "./model-normalize";
 import type { Syllabus, TokenUsage } from "./schemas";
@@ -229,6 +232,7 @@ const PAPER_TOOL: Tool = {
                 text: { type: "string", maxLength: MAX_QUESTION_TEXT_LENGTH },
                 marks: { type: ["number", "null"], minimum: 0, maximum: 200 },
                 eitherOrGroup: { type: ["string", "null"], maxLength: MAX_EITHER_OR_LENGTH },
+                eitherOrBranch: { type: ["string", "null"], maxLength: MAX_EITHER_OR_BRANCH_LENGTH },
                 unit: { type: ["integer", "null"], minimum: 1, maximum: 30 },
                 topic: {
                   type: ["string", "null"],
@@ -250,6 +254,18 @@ const PAPER_TOOL: Tool = {
             maxItems: 20,
             items: { type: "string", maxLength: MAX_REASON_LENGTH },
           },
+          detectedExamType: {
+            type: ["string", "null"],
+            enum: ["mid-term", "term-end", null],
+            description:
+              "ONLY if a printed header/title on this page clearly identifies the exam type. Otherwise null.",
+          },
+          detectedExamHeader: {
+            type: ["string", "null"],
+            maxLength: MAX_EXAM_HEADER_LENGTH,
+          },
+          trailingOrPending: { type: "boolean" },
+          startsWithOr: { type: "boolean" },
         },
         required: ["questions"],
       },
@@ -298,10 +314,13 @@ export async function extractPaperPageFromImage(params: {
             "- Extract ONLY questions visibly printed on this page.",
             "- NEVER guess marks, question numbers, either/or pairings, unit numbers, or topics.",
             "- If marks are cropped, blurry, handwritten ambiguously, or missing, set marks: null, status: 'unclear', and add a reason to unclearReasons.",
-            "- If two questions are joined by 'OR' (or choices like 1(a) OR 1(b)), give BOTH the exact same eitherOrGroup label (for example 'Q1' or 'Q3'). Otherwise set eitherOrGroup: null.",
+            "- If two questions or groups are joined by 'OR', give ALL of them the exact same eitherOrGroup label (e.g. 'Q3').",
+            "- For grouped alternatives like Q3 (a)+(b) OR (c), put (a) and (b) on eitherOrBranch: 'A' and (c) on eitherOrBranch: 'B'. For a simple pair 1(a) OR 1(b), use 'A' and 'B'.",
+            "- If 'OR' appears at the bottom of the page awaiting its alternative on the next page, set trailingOrPending: true and eitherOrBranch: 'A'. If this page starts with 'OR' continuing the previous page's trailing question, set startsWithOr: true, reuse its eitherOrGroup, and set eitherOrBranch: 'B'.",
             "- If a question appears to continue from the previous page or be cut off at the bottom (or an OR pair spans a page break), set status: 'unclear' and explain in unclearReasons.",
             "- Map unit and topic ONLY to the exact provided syllabus unit number and short topic name (under 80 characters) when clearly matched. If ambiguous or outside the syllabus, set unit and/or topic to null, status: 'unclear', and explain in unclearReasons.",
             "- Keep questionNumber and eitherOrGroup short (under 40 characters).",
+            "- For detectedExamType: set 'mid-term' or 'term-end' ONLY when the printed header/title on this page clearly identifies the exam type (e.g. Mid-term, CAT-I/II, Sessional -> 'mid-term'; Term-end, FAT, TEE, End-Semester, Final Examination -> 'term-end'), and copy that short snippet into detectedExamHeader. Otherwise set both to null.",
             "- Return results using the record_paper_questions tool.",
           ].join("\n"),
         },
@@ -352,6 +371,110 @@ export async function extractPaperPageFromImage(params: {
 
   return {
     data,
+    usage: extractUsage(response.usage),
+    stopReason: response.stopReason ?? null,
+    modelId,
+  };
+}
+
+const TAG_QUESTIONS_TOOL_NAME = "record_question_tags";
+
+const TAG_QUESTIONS_TOOL: Tool = {
+  toolSpec: {
+    name: TAG_QUESTIONS_TOOL_NAME,
+    description:
+      "Map extracted exam questions to exact units and topics from the supplied syllabus. Never guess ambiguous items.",
+    inputSchema: {
+      json: {
+        type: "object",
+        properties: {
+          tags: {
+            type: "array",
+            maxItems: 25,
+            items: {
+              type: "object",
+              properties: {
+                id: { type: "string", maxLength: 120 },
+                unit: { type: ["integer", "null"], minimum: 1, maximum: 30 },
+                topic: { type: ["string", "null"], maxLength: MAX_TOPIC_LENGTH },
+                reason: { type: ["string", "null"], maxLength: MAX_REASON_LENGTH },
+              },
+              required: ["id"],
+            },
+          },
+        },
+        required: ["tags"],
+      },
+    },
+  },
+};
+
+export async function tagQuestionsFromSyllabus(params: {
+  questions: Array<{ id: string; text: string }>;
+  syllabus: Syllabus;
+}) {
+  const modelId = getConfiguredModelId();
+  if (!modelId) {
+    throw new Error("Bedrock model is not configured (BEDROCK_MODEL_ID / AI_MODEL_ID missing).");
+  }
+  const syllabusText = formatSyllabusCompact(params.syllabus);
+  const questionsBlock = params.questions
+    .map((q) => `- id: ${JSON.stringify(q.id)} | question: ${JSON.stringify(q.text.slice(0, 800))}`)
+    .join("\n");
+  const allowedIds = new Set(params.questions.map((q) => q.id));
+
+  const response = await getClient().send(
+    new ConverseCommand({
+      modelId,
+      system: [
+        {
+          text: [
+            "You map extracted university exam questions to a provided syllabus.",
+            "STRICT ANTI-GUESSING RULES:",
+            "- Return one entry in tags for every input question id, using the exact id string.",
+            "- Match unit and topic ONLY to the exact provided syllabus unit number and short topic name when clearly matched.",
+            "- If a question is ambiguous or outside the syllabus, set unit and/or topic to null and add a brief reason.",
+            "- Never invent unit numbers or topic names.",
+            "- Return results using the record_question_tags tool.",
+          ].join("\n"),
+        },
+      ],
+      messages: [
+        {
+          role: "user",
+          content: [
+            {
+              text: [
+                "Syllabus units and topics (match ONLY exact topic names when confident):",
+                syllabusText,
+                "",
+                "Questions to tag:",
+                questionsBlock,
+              ].join("\n"),
+            },
+          ],
+        },
+      ],
+      inferenceConfig: {
+        maxTokens: 4096,
+        temperature: 0,
+      },
+      toolConfig: {
+        tools: [TAG_QUESTIONS_TOOL],
+        toolChoice: { tool: { name: TAG_QUESTIONS_TOOL_NAME } },
+      },
+    }),
+  );
+
+  if (response.stopReason === "max_tokens") {
+    throw new ModelOutputParseError("Topic tagging output was cut off (MAX_TOKENS). Please retry.");
+  }
+
+  const raw = getToolInput(response, TAG_QUESTIONS_TOOL_NAME);
+  const tags = normalizeQuestionTagsOutput(raw, allowedIds);
+
+  return {
+    data: { tags },
     usage: extractUsage(response.usage),
     stopReason: response.stopReason ?? null,
     modelId,

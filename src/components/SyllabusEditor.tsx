@@ -25,6 +25,7 @@ export function SyllabusEditor({
   onRenameTopic,
   onMergeTopics,
 }: SyllabusEditorProps) {
+  const [editingUnits, setEditingUnits] = useState<Set<number>>(new Set());
   const [newTopics, setNewTopics] = useState<Record<number, string>>({});
   const [editing, setEditing] = useState<{ unitNumber: number; index: number; value: string } | null>(null);
   const [merging, setMerging] = useState<{
@@ -33,6 +34,20 @@ export function SyllabusEditor({
     targetName: string;
     mergedName: string;
   } | null>(null);
+
+  function toggleUnitEdit(unitNumber: number) {
+    setEditingUnits((prev) => {
+      const next = new Set(prev);
+      if (next.has(unitNumber)) {
+        next.delete(unitNumber);
+        if (editing?.unitNumber === unitNumber) setEditing(null);
+        if (merging?.unitNumber === unitNumber) setMerging(null);
+      } else {
+        next.add(unitNumber);
+      }
+      return next;
+    });
+  }
 
   function addTopic(unitNumber: number) {
     const name = (newTopics[unitNumber] ?? "").trim();
@@ -84,8 +99,8 @@ export function SyllabusEditor({
   return (
     <div>
       {syllabus.subjectTitle ? (
-        <div style={{ fontSize: "0.88rem", fontWeight: 600, marginBottom: 10 }}>
-          Subject: {syllabus.subjectTitle}
+        <div style={{ fontSize: "0.9rem", fontWeight: 700, marginBottom: 10 }}>
+          {syllabus.subjectTitle}
         </div>
       ) : null}
 
@@ -104,18 +119,16 @@ export function SyllabusEditor({
       ) : null}
 
       {examMode === "mid-term" ? (
-        <p className="card-desc" style={{ marginBottom: 10 }}>
-          Tick the topics covered in your Mid-term (Units 1 and 2 are ticked by default). Use Rename or Merge to clean up any topic.
+        <p className="card-desc" style={{ marginBottom: 12 }}>
+          Tick the topics covered in your Mid-term (Units 1 and 2 are ticked by default).
         </p>
-      ) : (
-        <p className="card-desc" style={{ marginBottom: 10 }}>
-          Use Rename or Merge to combine or polish extracted topics. Linked questions update automatically.
-        </p>
-      )}
+      ) : null}
 
       {syllabus.units.map((unit) => {
         const unitKeys = unit.topics.map((t) => topicKey(unit.unitNumber, t.name));
         const allChecked = unitKeys.length > 0 && unitKeys.every((k) => coveredTopicKeys.has(k));
+        const isUnitEditing = editingUnits.has(unit.unitNumber);
+
         return (
           <div className="unit-box" key={unit.unitNumber}>
             <div className="unit-header">
@@ -138,15 +151,28 @@ export function SyllabusEditor({
                   Unit {unit.unitNumber}: {unit.title}
                 </span>
               </label>
-              <span className="badge badge-neutral">{unit.topics.length} topics</span>
+
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <span className="badge badge-neutral">{unit.topics.length} topics</span>
+                <button
+                  type="button"
+                  className={`collapse-toggle ${isUnitEditing ? "active" : ""}`}
+                  aria-expanded={isUnitEditing}
+                  onClick={() => toggleUnitEdit(unit.unitNumber)}
+                >
+                  <Pencil size={12} aria-hidden="true" />
+                  {isUnitEditing ? "Done" : "Edit topics"}
+                </button>
+              </div>
             </div>
 
             <ul className="topic-list">
               {unit.topics.map((t, idx) => {
                 const key = topicKey(unit.unitNumber, t.name);
-                const isEditing = editing?.unitNumber === unit.unitNumber && editing.index === idx;
+                const isEditing =
+                  isUnitEditing && editing?.unitNumber === unit.unitNumber && editing.index === idx;
                 const isMergingThis =
-                  merging?.unitNumber === unit.unitNumber && merging.sourceName === t.name;
+                  isUnitEditing && merging?.unitNumber === unit.unitNumber && merging.sourceName === t.name;
                 const otherTopics = unit.topics.filter((x) => x.name !== t.name);
 
                 return (
@@ -176,7 +202,7 @@ export function SyllabusEditor({
                             onClick={() => commitRename(unit.unitNumber, t.name)}
                             aria-label="Save topic name"
                           >
-                            <Check size={13} />
+                            <Check size={13} aria-hidden="true" />
                           </button>
                           <button
                             type="button"
@@ -184,7 +210,7 @@ export function SyllabusEditor({
                             onClick={() => setEditing(null)}
                             aria-label="Cancel rename"
                           >
-                            <X size={13} />
+                            <X size={13} aria-hidden="true" />
                           </button>
                         </div>
                       ) : (
@@ -200,55 +226,58 @@ export function SyllabusEditor({
                             <span>{t.name}</span>
                             {t.unclear ? (
                               <span className="badge badge-warn" title={t.unclearReason ?? "Flagged for review"}>
-                                <AlertTriangle size={11} /> Unclear
+                                <AlertTriangle size={11} aria-hidden="true" /> Unclear
                               </span>
                             ) : null}
                           </label>
-                          <div style={{ display: "flex", alignItems: "center", gap: 2 }}>
-                            <button
-                              type="button"
-                              className="btn btn-ghost btn-sm"
-                              onClick={() =>
-                                setEditing({ unitNumber: unit.unitNumber, index: idx, value: t.name })
-                              }
-                              title="Rename topic"
-                              aria-label={`Rename ${t.name}`}
-                            >
-                              <Pencil size={13} />
-                            </button>
-                            {otherTopics.length > 0 ? (
+
+                          {isUnitEditing ? (
+                            <div style={{ display: "flex", alignItems: "center", gap: 2 }}>
                               <button
                                 type="button"
                                 className="btn btn-ghost btn-sm"
-                                onClick={() => {
-                                  const firstTarget = otherTopics[0].name;
-                                  const combined = `${firstTarget} and ${t.name}`.slice(0, 80);
-                                  setMerging(
-                                    isMergingThis
-                                      ? null
-                                      : {
-                                          unitNumber: unit.unitNumber,
-                                          sourceName: t.name,
-                                          targetName: firstTarget,
-                                          mergedName: combined.length <= 80 ? combined : firstTarget,
-                                        },
-                                  );
-                                }}
-                                title="Merge into another topic"
-                                aria-label={`Merge ${t.name}`}
+                                onClick={() =>
+                                  setEditing({ unitNumber: unit.unitNumber, index: idx, value: t.name })
+                                }
+                                title="Rename topic"
+                                aria-label={`Rename ${t.name}`}
                               >
-                                <GitMerge size={13} />
+                                <Pencil size={13} aria-hidden="true" />
                               </button>
-                            ) : null}
-                            <button
-                              type="button"
-                              className="btn btn-ghost btn-sm"
-                              onClick={() => removeTopic(unit.unitNumber, idx)}
-                              aria-label={`Remove ${t.name}`}
-                            >
-                              <Trash2 size={14} />
-                            </button>
-                          </div>
+                              {otherTopics.length > 0 ? (
+                                <button
+                                  type="button"
+                                  className="btn btn-ghost btn-sm"
+                                  onClick={() => {
+                                    const firstTarget = otherTopics[0].name;
+                                    const combined = `${firstTarget} and ${t.name}`;
+                                    setMerging(
+                                      isMergingThis
+                                        ? null
+                                        : {
+                                            unitNumber: unit.unitNumber,
+                                            sourceName: t.name,
+                                            targetName: firstTarget,
+                                            mergedName: combined.length <= 80 ? combined : firstTarget,
+                                          },
+                                    );
+                                  }}
+                                  title="Merge into another topic"
+                                  aria-label={`Merge ${t.name}`}
+                                >
+                                  <GitMerge size={13} aria-hidden="true" />
+                                </button>
+                              ) : null}
+                              <button
+                                type="button"
+                                className="btn btn-ghost btn-sm"
+                                onClick={() => removeTopic(unit.unitNumber, idx)}
+                                aria-label={`Remove ${t.name}`}
+                              >
+                                <Trash2 size={14} aria-hidden="true" />
+                              </button>
+                            </div>
+                          ) : null}
                         </>
                       )}
                     </div>
@@ -307,26 +336,28 @@ export function SyllabusEditor({
               })}
             </ul>
 
-            <div style={{ display: "flex", gap: 6, marginTop: 8 }}>
-              <input
-                type="text"
-                className="input"
-                style={{ flex: 1, fontSize: "0.82rem", padding: "4px 8px" }}
-                placeholder="Add topic..."
-                maxLength={80}
-                value={newTopics[unit.unitNumber] ?? ""}
-                onChange={(e) => setNewTopics((prev) => ({ ...prev, [unit.unitNumber]: e.target.value }))}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    addTopic(unit.unitNumber);
-                  }
-                }}
-              />
-              <button type="button" className="btn btn-sm" onClick={() => addTopic(unit.unitNumber)}>
-                <Plus size={13} /> Add
-              </button>
-            </div>
+            {isUnitEditing ? (
+              <div style={{ display: "flex", gap: 6, marginTop: 10 }}>
+                <input
+                  type="text"
+                  className="input"
+                  style={{ flex: 1, fontSize: "0.82rem", padding: "5px 8px" }}
+                  placeholder="Add topic..."
+                  maxLength={80}
+                  value={newTopics[unit.unitNumber] ?? ""}
+                  onChange={(e) => setNewTopics((prev) => ({ ...prev, [unit.unitNumber]: e.target.value }))}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      addTopic(unit.unitNumber);
+                    }
+                  }}
+                />
+                <button type="button" className="btn btn-sm" onClick={() => addTopic(unit.unitNumber)}>
+                  <Plus size={13} aria-hidden="true" /> Add
+                </button>
+              </div>
+            ) : null}
           </div>
         );
       })}

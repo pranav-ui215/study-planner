@@ -1,3 +1,4 @@
+import { computeTopicEffectiveMarks } from "./or-grouping";
 import {
   type ExamMode,
   type PaperItem,
@@ -33,6 +34,7 @@ export interface RankingResult {
   totalPapersInScope: number;
   scopedPaperLabels: string[];
   topics: RankedTopic[];
+  unassignedQuestions: QuestionRecord[];
   excludedCount: number;
   fallbackNotice: string | null;
 }
@@ -83,6 +85,7 @@ export function computeTopicRankings(params: {
       totalPapersInScope: 0,
       scopedPaperLabels: [],
       topics: [],
+      unassignedQuestions: [],
       excludedCount: questions.length,
       fallbackNotice,
     };
@@ -97,7 +100,18 @@ export function computeTopicRankings(params: {
 
   const excludedCount = candidates.length - includedQuestions.length;
 
-  // Group by topicKey
+  // Separate unassigned questions (missing unit or topic) so they never appear as a ranked topic.
+  const assignedQuestions: QuestionRecord[] = [];
+  const unassignedQuestions: QuestionRecord[] = [];
+  for (const q of includedQuestions) {
+    if (q.unit === null || !q.topic?.trim()) {
+      unassignedQuestions.push(q);
+    } else {
+      assignedQuestions.push(q);
+    }
+  }
+
+  // Group assigned questions by topicKey
   const byTopic = new Map<
     string,
     {
@@ -112,13 +126,13 @@ export function computeTopicRankings(params: {
     }
   >();
 
-  for (const q of includedQuestions) {
+  for (const q of assignedQuestions) {
     const key = topicKey(q.unit, q.topic);
     let entry = byTopic.get(key);
     if (!entry) {
       entry = {
         unit: q.unit,
-        topic: q.topic?.trim() || "Unassigned / Needs Review",
+        topic: q.topic!.trim(),
         questions: [],
         paperIds: new Set(),
         paperLabels: new Set(),
@@ -142,29 +156,10 @@ export function computeTopicRankings(params: {
     }
   }
 
-  // Compute effective marks per topic, avoiding double-counting either/or pairs within the same paper.
-  // For questions without an eitherOrGroup, marks add directly.
-  // For questions sharing (paperId, eitherOrGroup), each topic takes the max marks sum it can achieve on a single branch
-  // — approximated safely as max marks among this topic's questions in that OR group (so two 10m options of the same topic count as 10m, not 20m).
+  // Compute effective marks per topic, supporting grouped alternatives like Q3 (a)+(b) OR (c)
+  // (sum within the same branch, then take the max single branch per OR group so marks count once).
   const topics: RankedTopic[] = Array.from(byTopic.entries()).map(([key, entry]) => {
-    let effectiveMarks = 0;
-    const orBuckets = new Map<string, number>();
-
-    for (const q of entry.questions) {
-      const m = q.marks ?? 0;
-      const group = q.eitherOrGroup?.trim();
-      if (!group) {
-        effectiveMarks += m;
-      } else {
-        const bucketKey = `${q.paperId}::${group.toLowerCase()}`;
-        const prev = orBuckets.get(bucketKey) ?? 0;
-        if (m > prev) orBuckets.set(bucketKey, m);
-      }
-    }
-
-    for (const maxBranchMarks of orBuckets.values()) {
-      effectiveMarks += maxBranchMarks;
-    }
+    const effectiveMarks = computeTopicEffectiveMarks(entry.questions);
 
     return {
       key,
@@ -198,7 +193,68 @@ export function computeTopicRankings(params: {
     totalPapersInScope: scopedPapers.length,
     scopedPaperLabels: scopedPapers.map((p) => p.label),
     topics,
+    unassignedQuestions,
     excludedCount,
     fallbackNotice,
   };
+}
+
+/**
+ * Decides the exam mode after papers are added.
+ * Never overrides a manual user selection, and keeps the current mode if papers are mixed.
+ */
+export function resolveAutoExamMode(params: {
+  papers: Array<{ paperType: "mid-term" | "term-end" }>;
+  currentMode: ExamMode;
+  hasManualChoice: boolean;
+}): ExamMode {
+  if (params.hasManualChoice || params.papers.length === 0) {
+    return params.currentMode;
+  }
+  const firstType = params.papers[0].paperType;
+  const allSame = params.papers.every((p) => p.paperType === firstType);
+  return allSame ? firstType : params.currentMode;
+}
+
+/**
+ * Builds a plain-English summary shown under the Study map heading stating which exam
+ * it is for and which papers it uses (e.g. "Term-end map from 2 term-end papers").
+ */
+export function formatStudyMapSummary(params: {
+  examMode: ExamMode;
+  sourceMode: RankingSourceMode;
+  totalPapersInScope: number;
+  midTermPaperCount?: number;
+  termEndPaperCount?: number;
+}): string {
+  const { examMode, sourceMode, totalPapersInScope } = params;
+  const examLabel = examMode === "mid-term" ? "Mid-term" : "Term-end";
+  const paperWord = totalPapersInScope === 1 ? "paper" : "papers";
+
+  if (sourceMode === "empty" || totalPapersInScope === 0) {
+    return `${examLabel} map — no matching papers yet`;
+  }
+  if (sourceMode === "term-end-papers") {
+    return `Term-end map from ${totalPapersInScope} term-end ${paperWord}`;
+  }
+  if (sourceMode === "mid-term-papers") {
+    return `Mid-term map from ${totalPapersInScope} mid-term ${paperWord}`;
+  }
+  if (sourceMode === "term-end-fallback") {
+    return `Mid-term map from ${totalPapersInScope} term-end ${paperWord} (filtered to covered topics)`;
+  }
+
+  // sourceMode === "all-papers"
+  const m = params.midTermPaperCount ?? 0;
+  const t = params.termEndPaperCount ?? 0;
+  if (m > 0 && t > 0) {
+    return `${examLabel} map from ${t} term-end and ${m} mid-term ${totalPapersInScope === 1 ? "paper" : "papers"}`;
+  }
+  if (t > 0) {
+    return `${examLabel} map from ${t} term-end ${t === 1 ? "paper" : "papers"}`;
+  }
+  if (m > 0) {
+    return `${examLabel} map from ${m} mid-term ${m === 1 ? "paper" : "papers"}`;
+  }
+  return `${examLabel} map from ${totalPapersInScope} ${paperWord}`;
 }

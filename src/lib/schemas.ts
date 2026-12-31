@@ -72,6 +72,7 @@ export const ModelQuestionOutputSchema = z.object({
   text: z.string().min(1).max(2000),
   marks: z.number().min(0).max(200).nullable().optional(),
   eitherOrGroup: z.string().max(40).nullable().optional(),
+  eitherOrBranch: z.string().max(20).nullable().optional(),
   unit: z.number().int().min(1).max(30).nullable().optional(),
   topic: z.string().max(200).nullable().optional(),
   status: z.enum(["clear", "unclear"]),
@@ -81,6 +82,23 @@ export const ModelQuestionOutputSchema = z.object({
 export const ModelPaperPageOutputSchema = z.object({
   questions: z.array(ModelQuestionOutputSchema).max(40),
   pageWarnings: z.array(z.string().max(300)).max(20).optional(),
+  detectedExamType: z.enum(["mid-term", "term-end"]).nullable().optional(),
+  detectedExamHeader: z.string().max(120).nullable().optional(),
+  trailingOrPending: z.boolean().optional(),
+  startsWithOr: z.boolean().optional(),
+});
+
+export const TagQuestionsRequestSchema = z.object({
+  syllabus: SyllabusSchema,
+  questions: z
+    .array(
+      z.object({
+        id: z.string().min(1).max(120),
+        text: z.string().min(1).max(2000),
+      }),
+    )
+    .min(1)
+    .max(25),
 });
 
 export interface QuestionRecord {
@@ -93,10 +111,12 @@ export interface QuestionRecord {
   text: string;
   marks: number | null;
   eitherOrGroup: string | null;
+  eitherOrBranch?: string | null;
   unit: number | null;
   topic: string | null;
   status: "clear" | "unclear";
   unclearReasons: string[];
+  extractedWithoutSyllabus?: boolean;
 }
 
 export interface PaperPageItem {
@@ -114,6 +134,9 @@ export interface PaperItem {
   label: string;
   paperType: PaperType;
   pages: PaperPageItem[];
+  detectedPaperType?: PaperType | null;
+  detectedHeaderText?: string | null;
+  headerMismatchDismissed?: boolean;
 }
 
 export function topicKey(unit: number | null, topic: string | null): string {

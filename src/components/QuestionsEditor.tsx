@@ -1,6 +1,6 @@
 "use client";
 
-import { AlertTriangle, CheckCircle2, Eye, Plus, Trash2 } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Eye, Pencil, Plus, Trash2 } from "lucide-react";
 import { useState } from "react";
 import type { PaperItem, QuestionRecord, Syllabus } from "@/lib/schemas";
 
@@ -11,7 +11,7 @@ interface QuestionsEditorProps {
   highlightedQuestionId: string | null;
   onUpdateQuestion: (id: string, patch: Partial<QuestionRecord>) => void;
   onDeleteQuestion: (id: string) => void;
-  onAddManualQuestion: () => void;
+  onAddManualQuestion: () => string | null;
   onPreviewSource: (paperId: string, pageNumber: number, questionLabel: string) => void;
 }
 
@@ -26,9 +26,26 @@ export function QuestionsEditor({
   onPreviewSource,
 }: QuestionsEditorProps) {
   const [filterUnclearOnly, setFilterUnclearOnly] = useState(false);
+  const [editingIds, setEditingIds] = useState<Set<string>>(new Set());
 
   const unclearCount = questions.filter((q) => q.status === "unclear").length;
   const visible = filterUnclearOnly ? questions.filter((q) => q.status === "unclear") : questions;
+
+  function toggleEdit(id: string) {
+    setEditingIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  function handleAdd() {
+    const newId = onAddManualQuestion();
+    if (newId) {
+      setEditingIds((prev) => new Set(prev).add(newId));
+    }
+  }
 
   function topicsForUnit(unitNumber: number | null): string[] {
     if (!syllabus || unitNumber === null) return [];
@@ -38,11 +55,21 @@ export function QuestionsEditor({
 
   return (
     <div>
-      <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 10, marginBottom: 12 }}>
+      <div
+        style={{
+          display: "flex",
+          flexWrap: "wrap",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 10,
+          marginBottom: 14,
+        }}
+      >
         <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
           <button
             type="button"
             className={`btn btn-sm ${!filterUnclearOnly ? "btn-primary" : ""}`}
+            aria-pressed={!filterUnclearOnly}
             onClick={() => setFilterUnclearOnly(false)}
           >
             All ({questions.length})
@@ -50,14 +77,15 @@ export function QuestionsEditor({
           <button
             type="button"
             className={`btn btn-sm ${filterUnclearOnly ? "btn-primary" : ""}`}
+            aria-pressed={filterUnclearOnly}
             onClick={() => setFilterUnclearOnly(true)}
           >
-            <AlertTriangle size={13} /> Flagged / Unclear ({unclearCount})
+            <AlertTriangle size={13} aria-hidden="true" /> Flagged ({unclearCount})
           </button>
         </div>
 
-        <button type="button" className="btn btn-sm" onClick={onAddManualQuestion} disabled={papers.length === 0}>
-          <Plus size={14} /> Add question
+        <button type="button" className="btn btn-sm" onClick={handleAdd} disabled={papers.length === 0}>
+          <Plus size={14} aria-hidden="true" /> Add question
         </button>
       </div>
 
@@ -68,6 +96,7 @@ export function QuestionsEditor({
       ) : (
         visible.map((q) => {
           const isHighlighted = highlightedQuestionId === q.id;
+          const isEditing = editingIds.has(q.id);
           const unitOptions = syllabus?.units ?? [];
           const topicOptions = topicsForUnit(q.unit);
           const hasPagePreview = Boolean(
@@ -75,28 +104,30 @@ export function QuestionsEditor({
           );
 
           return (
-            <div
+            <article
               key={q.id}
               id={`question-${q.id}`}
               className={`q-item ${q.status === "unclear" ? "unclear" : ""} ${isHighlighted ? "highlighted" : ""}`}
             >
               <div className="q-top">
                 <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
-                  <span className="badge badge-neutral">{q.paperLabel}</span>
-                  <span className={`badge ${q.paperType === "mid-term" ? "badge-accent" : "badge-neutral"}`}>
-                    {q.paperType === "mid-term" ? "Mid-term" : "Term-end"}
+                  <span className="badge badge-neutral">
+                    {q.paperLabel} · p.{q.pageNumber}
                   </span>
-                  <span className="badge badge-neutral">Page {q.pageNumber}</span>
-                  {q.eitherOrGroup ? (
-                    <span className="badge badge-accent">OR group: {q.eitherOrGroup}</span>
-                  ) : null}
+                  {q.questionNumber ? <span className="badge badge-neutral">{q.questionNumber}</span> : null}
+                  {q.marks !== null ? (
+                    <span className="badge badge-accent">{q.marks}m</span>
+                  ) : (
+                    <span className="badge badge-warn">?m</span>
+                  )}
+                  {q.eitherOrGroup ? <span className="badge badge-neutral">{q.eitherOrGroup} OR</span> : null}
                   {q.status === "unclear" ? (
                     <span className="badge badge-warn">
-                      <AlertTriangle size={11} /> Unclear
+                      <AlertTriangle size={11} aria-hidden="true" /> Unclear
                     </span>
                   ) : (
                     <span className="badge badge-ok">
-                      <CheckCircle2 size={11} /> Clear
+                      <CheckCircle2 size={11} aria-hidden="true" /> Clear
                     </span>
                   )}
                 </div>
@@ -110,30 +141,25 @@ export function QuestionsEditor({
                         onPreviewSource(q.paperId, q.pageNumber, `${q.paperLabel} — ${q.questionNumber ?? "Question"}`)
                       }
                     >
-                      <Eye size={13} /> View page
+                      <Eye size={13} aria-hidden="true" /> View page
                     </button>
                   ) : null}
                   <button
                     type="button"
-                    className="btn btn-sm"
-                    onClick={() =>
-                      onUpdateQuestion(q.id, {
-                        status: q.status === "unclear" ? "clear" : "unclear",
-                        unclearReasons: q.status === "unclear" ? [] : q.unclearReasons,
-                      })
-                    }
+                    className={`btn btn-sm ${isEditing ? "btn-primary" : ""}`}
+                    aria-expanded={isEditing}
+                    onClick={() => toggleEdit(q.id)}
                   >
-                    {q.status === "unclear" ? "Mark clear" : "Flag unclear"}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-ghost btn-sm"
-                    onClick={() => onDeleteQuestion(q.id)}
-                    aria-label="Delete question"
-                  >
-                    <Trash2 size={14} />
+                    <Pencil size={13} aria-hidden="true" /> {isEditing ? "Done" : "Edit"}
                   </button>
                 </div>
+              </div>
+
+              <p className="q-read-text">{q.text}</p>
+
+              <div className="q-read-meta">
+                {q.unit !== null ? `Unit ${q.unit}` : "Unit unset"} · {q.topic || "Topic unset"} ·{" "}
+                {q.paperType === "mid-term" ? "Mid-term" : "Term-end"}
               </div>
 
               {q.unclearReasons.length > 0 ? (
@@ -144,108 +170,148 @@ export function QuestionsEditor({
                 </div>
               ) : null}
 
-              <div className="q-fields">
-                <label className="field-label">
-                  Q #
-                  <input
-                    className="input"
-                    value={q.questionNumber ?? ""}
-                    placeholder="e.g. Q1(a)"
-                    onChange={(e) => onUpdateQuestion(q.id, { questionNumber: e.target.value || null })}
-                  />
-                </label>
+              {isEditing ? (
+                <>
+                  <div className="q-fields">
+                    <label className="field-label">
+                      Q #
+                      <input
+                        className="input"
+                        value={q.questionNumber ?? ""}
+                        placeholder="e.g. Q1(a)"
+                        onChange={(e) => onUpdateQuestion(q.id, { questionNumber: e.target.value || null })}
+                      />
+                    </label>
 
-                <label className="field-label">
-                  Question Text
-                  <input
-                    className="input"
-                    value={q.text}
-                    onChange={(e) => onUpdateQuestion(q.id, { text: e.target.value })}
-                  />
-                </label>
+                    <label className="field-label">
+                      Question Text
+                      <input
+                        className="input"
+                        value={q.text}
+                        onChange={(e) => onUpdateQuestion(q.id, { text: e.target.value })}
+                      />
+                    </label>
 
-                <label className="field-label">
-                  Marks
-                  <input
-                    className="input"
-                    type="number"
-                    min={0}
-                    max={200}
-                    step={0.5}
-                    placeholder="?"
-                    value={q.marks ?? ""}
-                    onChange={(e) =>
-                      onUpdateQuestion(q.id, {
-                        marks: e.target.value === "" ? null : Number(e.target.value),
-                      })
-                    }
-                  />
-                </label>
+                    <label className="field-label">
+                      Marks
+                      <input
+                        className="input"
+                        type="number"
+                        min={0}
+                        max={200}
+                        step={0.5}
+                        placeholder="?"
+                        value={q.marks ?? ""}
+                        onChange={(e) =>
+                          onUpdateQuestion(q.id, {
+                            marks: e.target.value === "" ? null : Number(e.target.value),
+                          })
+                        }
+                      />
+                    </label>
 
-                <label className="field-label">
-                  Either/Or Pair
-                  <input
-                    className="input"
-                    value={q.eitherOrGroup ?? ""}
-                    placeholder="None"
-                    onChange={(e) => onUpdateQuestion(q.id, { eitherOrGroup: e.target.value || null })}
-                  />
-                </label>
+                    <label className="field-label">
+                      Either/Or
+                      <input
+                        className="input"
+                        value={q.eitherOrGroup ?? ""}
+                        placeholder="e.g. Q3"
+                        onChange={(e) => onUpdateQuestion(q.id, { eitherOrGroup: e.target.value || null })}
+                      />
+                    </label>
 
-                <label className="field-label">
-                  Unit
-                  <select
-                    className="input"
-                    value={q.unit ?? ""}
-                    onChange={(e) => {
-                      const nextUnit = e.target.value === "" ? null : Number(e.target.value);
-                      onUpdateQuestion(q.id, { unit: nextUnit, topic: null });
-                    }}
-                  >
-                    <option value="">Unset</option>
-                    {unitOptions.length > 0
-                      ? unitOptions.map((u) => (
-                          <option key={u.unitNumber} value={u.unitNumber}>
-                            Unit {u.unitNumber}
-                          </option>
-                        ))
-                      : [1, 2, 3, 4, 5, 6].map((n) => (
-                          <option key={n} value={n}>
-                            Unit {n}
-                          </option>
-                        ))}
-                  </select>
-                </label>
+                    <label className="field-label">
+                      Branch
+                      <input
+                        className="input"
+                        value={q.eitherOrBranch ?? ""}
+                        placeholder="A / B"
+                        onChange={(e) =>
+                          onUpdateQuestion(q.id, {
+                            eitherOrBranch: e.target.value.trim() ? e.target.value.trim().toUpperCase() : null,
+                          })
+                        }
+                      />
+                    </label>
 
-                <label className="field-label">
-                  Topic
-                  {topicOptions.length > 0 ? (
-                    <select
-                      className="input"
-                      value={q.topic ?? ""}
-                      onChange={(e) => onUpdateQuestion(q.id, { topic: e.target.value || null })}
+                    <label className="field-label">
+                      Unit
+                      <select
+                        className="input"
+                        value={q.unit ?? ""}
+                        onChange={(e) => {
+                          const nextUnit = e.target.value === "" ? null : Number(e.target.value);
+                          onUpdateQuestion(q.id, { unit: nextUnit, topic: null });
+                        }}
+                      >
+                        <option value="">Unset</option>
+                        {unitOptions.length > 0
+                          ? unitOptions.map((u) => (
+                              <option key={u.unitNumber} value={u.unitNumber}>
+                                Unit {u.unitNumber}
+                              </option>
+                            ))
+                          : [1, 2, 3, 4, 5, 6].map((n) => (
+                              <option key={n} value={n}>
+                                Unit {n}
+                              </option>
+                            ))}
+                      </select>
+                    </label>
+
+                    <label className="field-label">
+                      Topic
+                      {topicOptions.length > 0 ? (
+                        <select
+                          className="input"
+                          value={q.topic ?? ""}
+                          onChange={(e) => onUpdateQuestion(q.id, { topic: e.target.value || null })}
+                        >
+                          <option value="">Unset</option>
+                          {topicOptions.map((name) => (
+                            <option key={name} value={name}>
+                              {name}
+                            </option>
+                          ))}
+                          {q.topic && !topicOptions.includes(q.topic) ? (
+                            <option value={q.topic}>{q.topic} (custom)</option>
+                          ) : null}
+                        </select>
+                      ) : (
+                        <input
+                          className="input"
+                          value={q.topic ?? ""}
+                          placeholder="Topic name"
+                          onChange={(e) => onUpdateQuestion(q.id, { topic: e.target.value || null })}
+                        />
+                      )}
+                    </label>
+                  </div>
+
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 10 }}>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() =>
+                        onUpdateQuestion(q.id, {
+                          status: q.status === "unclear" ? "clear" : "unclear",
+                          unclearReasons: q.status === "unclear" ? [] : q.unclearReasons,
+                        })
+                      }
                     >
-                      <option value="">Unset / Needs review</option>
-                      {topicOptions.map((name) => (
-                        <option key={name} value={name}>
-                          {name}
-                        </option>
-                      ))}
-                      {q.topic && !topicOptions.includes(q.topic) ? (
-                        <option value={q.topic}>{q.topic} (custom)</option>
-                      ) : null}
-                    </select>
-                  ) : (
-                    <input
-                      className="input"
-                      value={q.topic ?? ""}
-                      placeholder="Topic name"
-                      onChange={(e) => onUpdateQuestion(q.id, { topic: e.target.value || null })}
-                    />
-                  )}
-                </label>
-              </div>
-            </div>
+                      {q.status === "unclear" ? "Mark clear" : "Flag unclear"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-danger btn-sm"
+                      onClick={() => onDeleteQuestion(q.id)}
+                    >
+                      <Trash2 size={13} aria-hidden="true" /> Delete
+                    </button>
+                  </div>
+                </>
+              ) : null}
+            </article>
           );
         })
       )}

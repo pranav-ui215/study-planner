@@ -41,22 +41,55 @@ export function deriveCombinedImageLabel(firstFilename: string, fallback: string
   return derivePaperLabel(`${base}.jpg`, fallback);
 }
 
+export function normalizeFilenameForMatch(filename: string): string {
+  return filename
+    .replace(/\.[^.]+$/, "")
+    // Split camelCase / PascalCase boundaries (e.g. TermEnd -> Term End, FinalExam -> Final Exam)
+    .replace(/([a-z])([A-Z])/g, "$1 $2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+    // Split letters and digits (e.g. CAT1 -> CAT 1, FAT2024 -> FAT 2024)
+    .replace(/([A-Za-z])(\d)/g, "$1 $2")
+    .replace(/(\d)([A-Za-z])/g, "$1 $2")
+    .replace(/[._-]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function detectPaperTypeFromFilename(filename: string): PaperType | null {
+  const stem = normalizeFilenameForMatch(filename);
+  if (!stem) return null;
+
+  const hasMidTerm =
+    /\b(mid|mid\s*term|mid\s*sem(ester)?|cat|sessional|internal|ia)\b/i.test(stem);
+  const hasTermEnd =
+    /\b(fat|tee|term\s*end|end\s*sem(ester)?|end\s*term|final(s)?|semester\s*end|see)\b/i.test(
+      stem,
+    );
+
+  if (hasMidTerm && !hasTermEnd) return "mid-term";
+  if (hasTermEnd && !hasMidTerm) return "term-end";
+  return null;
+}
+
+export function detectPaperTypeFromFilenames(filenames: string[]): PaperType | null {
+  let midCount = 0;
+  let termCount = 0;
+  for (const name of filenames) {
+    const detected = detectPaperTypeFromFilename(name);
+    if (detected === "mid-term") midCount += 1;
+    else if (detected === "term-end") termCount += 1;
+  }
+  if (midCount > 0 && termCount === 0) return "mid-term";
+  if (termCount > 0 && midCount === 0) return "term-end";
+  return null;
+}
+
 export function inferPaperTypeFromFilename(
   filename: string,
   fallback: PaperType,
 ): { paperType: PaperType; inferred: boolean } {
-  const stem = filename.replace(/\.[^.]+$/, "").replace(/[._-]+/g, " ");
-  const hasMidTerm =
-    /\b(mid\s*term|midterm|mid\s*sem(ester)?|midsem|sessional|internal|ia\s*[12]?|mt)\b/i.test(
-      stem,
-    );
-  const hasTermEnd =
-    /\b(term\s*end|termend|end\s*sem(ester)?|endsem|end\s*term|final(s)?|semester\s*end|see|te)\b/i.test(
-      stem,
-    );
-
-  if (hasMidTerm && !hasTermEnd) return { paperType: "mid-term", inferred: true };
-  if (hasTermEnd && !hasMidTerm) return { paperType: "term-end", inferred: true };
+  const detected = detectPaperTypeFromFilename(filename);
+  if (detected) return { paperType: detected, inferred: true };
   return { paperType: fallback, inferred: false };
 }
 
@@ -64,16 +97,8 @@ export function inferPaperTypeFromFilenames(
   filenames: string[],
   fallback: PaperType,
 ): { paperType: PaperType; inferred: boolean } {
-  let midCount = 0;
-  let termCount = 0;
-  for (const name of filenames) {
-    const res = inferPaperTypeFromFilename(name, fallback);
-    if (!res.inferred) continue;
-    if (res.paperType === "mid-term") midCount += 1;
-    else termCount += 1;
-  }
-  if (midCount > 0 && termCount === 0) return { paperType: "mid-term", inferred: true };
-  if (termCount > 0 && midCount === 0) return { paperType: "term-end", inferred: true };
+  const detected = detectPaperTypeFromFilenames(filenames);
+  if (detected) return { paperType: detected, inferred: true };
   return { paperType: fallback, inferred: false };
 }
 

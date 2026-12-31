@@ -1,6 +1,8 @@
 import { GoogleGenAI, ThinkingLevel } from "@google/genai";
 import {
+  MAX_EITHER_OR_BRANCH_LENGTH,
   MAX_EITHER_OR_LENGTH,
+  MAX_EXAM_HEADER_LENGTH,
   MAX_QUESTION_NUMBER_LENGTH,
   MAX_QUESTION_TEXT_LENGTH,
   MAX_REASON_LENGTH,
@@ -9,6 +11,7 @@ import {
   MAX_UNIT_TITLE_LENGTH,
   ModelOutputParseError,
   normalizePaperPageOutput,
+  normalizeQuestionTagsOutput,
   normalizeSyllabusOutput,
 } from "./model-normalize";
 import type { Syllabus, TokenUsage } from "./schemas";
@@ -250,7 +253,11 @@ const PAPER_JSON_SCHEMA = {
           },
           eitherOrGroup: {
             type: ["string", "null"],
-            description: `Shared short label under ${MAX_EITHER_OR_LENGTH} chars (e.g. Q1) for OR pairs, else null.`,
+            description: `Shared short label under ${MAX_EITHER_OR_LENGTH} chars (e.g. Q1 or Q3) for OR alternatives, else null.`,
+          },
+          eitherOrBranch: {
+            type: ["string", "null"],
+            description: `Short branch label under ${MAX_EITHER_OR_BRANCH_LENGTH} chars (e.g. 'A' or 'B') for grouped OR alternatives like Q3 (a)+(b) OR (c) — give (a) and (b) branch 'A' and (c) branch 'B'. Null if not in an OR group.`,
           },
           unit: {
             type: ["integer", "null"],
@@ -274,6 +281,23 @@ const PAPER_JSON_SCHEMA = {
       type: "array",
       description: `Up to 20 brief warnings (each under ${MAX_REASON_LENGTH} chars).`,
       items: { type: "string" },
+    },
+    detectedExamType: {
+      type: ["string", "null"],
+      description:
+        "Must be 'mid-term', 'term-end', or null. Set ONLY if a printed header/title on this page clearly states the exam type (e.g. Mid-term, CAT-I/II, Sessional -> 'mid-term'; Term-end, FAT, TEE, Final Exam, End-Semester -> 'term-end'). Otherwise null. Never guess from marks or question count.",
+    },
+    detectedExamHeader: {
+      type: ["string", "null"],
+      description: `Short verbatim header snippet (under ${MAX_EXAM_HEADER_LENGTH} chars) showing the exam type, or null if not clearly printed.`,
+    },
+    trailingOrPending: {
+      type: "boolean",
+      description: "True ONLY if the word 'OR' appears at the bottom of this page with its alternative continuing on the next page.",
+    },
+    startsWithOr: {
+      type: "boolean",
+      description: "True ONLY if this page begins with 'OR' (or an alternative continuing an OR question from the bottom of the previous page).",
     },
   },
   required: ["questions"],
@@ -548,10 +572,14 @@ async function runExtractPaperPageWithModel(
           "- Extract ONLY questions visibly printed on this page.",
           "- NEVER guess marks, question numbers, either/or pairings, unit numbers, or topics.",
           "- If marks are cropped, blurry, handwritten ambiguously, or missing, set marks: null, status: 'unclear', and add a reason to unclearReasons.",
-          "- If two questions are joined by 'OR' (or choices like 1(a) OR 1(b)), give BOTH the exact same eitherOrGroup label (for example 'Q1' or 'Q3'). Otherwise set eitherOrGroup: null.",
+          "- If two questions or groups are joined by 'OR', give ALL of them the exact same canonical eitherOrGroup label (for example 'Q3').",
+          "- For grouped alternatives like Q3 (a)+(b) OR (c), put sub-parts (a) and (b) on eitherOrBranch: 'A', and alternative (c) on eitherOrBranch: 'B'. For a simple pair 1(a) OR 1(b), use eitherOrBranch: 'A' on 1(a) and 'B' on 1(b). Otherwise set both eitherOrGroup and eitherOrBranch to null.",
+          "- If 'OR' appears at the bottom of this page awaiting its alternative on the next page, set eitherOrGroup to that question label (e.g. 'Q3'), eitherOrBranch: 'A', and trailingOrPending: true.",
+          "- If this page starts with 'OR' continuing the previous page's trailing question (from the previous-page hint), set startsWithOr: true, reuse that exact eitherOrGroup label, and set eitherOrBranch: 'B'.",
           "- If a question appears to continue from the previous page or be cut off at the bottom (or an OR pair spans a page break), set status: 'unclear' and explain in unclearReasons.",
           "- Map unit and topic ONLY to the exact provided syllabus unit number and short topic name (under 80 characters) when clearly matched. If ambiguous or outside the syllabus, set unit and/or topic to null, status: 'unclear', and explain in unclearReasons.",
           "- Keep questionNumber and eitherOrGroup short (under 40 characters).",
+          "- For detectedExamType: set 'mid-term' or 'term-end' ONLY when the printed header/title on this page clearly identifies the exam type (for example Mid-term, CAT-I, CAT-II, Sessional -> 'mid-term'; Term-end, FAT, TEE, End-Semester, Final Examination -> 'term-end'). Copy that short header snippet into detectedExamHeader. If no clear header is printed on this page, set both detectedExamType and detectedExamHeader to null. Never guess from marks or question count.",
           "- Output strictly JSON matching the provided schema.",
         ].join("\n"),
         responseMimeType: "application/json",
@@ -607,6 +635,167 @@ async function runExtractPaperPageWithModel(
       route: "extract-paper-page",
       modelId,
       pageNumber: params.pageNumber,
+    });
+  }
+}
+
+const TAG_QUESTIONS_JSON_SCHEMA = {
+  type: "object",
+  properties: {
+    tags: {
+      type: "array",
+      description: "One entry per supplied question ID.",
+      items: {
+        type: "object",
+        properties: {
+          id: { type: "string", description: "Exact question id supplied in the input." },
+          unit: {
+            type: ["integer", "null"],
+            description: "Matched syllabus unit integer (1 to 30), or null if ambiguous/outside syllabus.",
+          },
+          topic: {
+            type: ["string", "null"],
+            description: `Exact short syllabus topic name under ${MAX_TOPIC_LENGTH} chars, or null if ambiguous/outside syllabus.`,
+          },
+          reason: {
+            type: ["string", "null"],
+            description: `Brief reason under ${MAX_REASON_LENGTH} chars when unit or topic is null; else null.`,
+          },
+        },
+        required: ["id"],
+      },
+    },
+  },
+  required: ["tags"],
+} as const;
+
+export async function tagQuestionsWithGemini(params: {
+  questions: Array<{ id: string; text: string }>;
+  syllabus: Syllabus;
+  preferFallback?: boolean;
+}) {
+  const primaryModel = getGeminiModelId();
+  const fallbackModel = getGeminiFallbackModelId();
+  const candidates =
+    params.preferFallback && fallbackModel
+      ? [fallbackModel, primaryModel]
+      : fallbackModel
+        ? [primaryModel, fallbackModel]
+        : [primaryModel];
+
+  let lastOverloaded: ModelOverloadedError | null = null;
+  for (let i = 0; i < candidates.length; i += 1) {
+    const modelId = candidates[i];
+    const fallbackUsed = modelId !== primaryModel;
+    try {
+      return await runTagQuestionsWithModel(modelId, fallbackUsed, params);
+    } catch (err) {
+      if (err instanceof ModelOverloadedError && i + 1 < candidates.length) {
+        lastOverloaded = err;
+        logGeminiEvent("info", {
+          route: "tag-questions",
+          event: "switching_to_fallback",
+          fromModel: modelId,
+          toModel: candidates[i + 1],
+          questionCount: params.questions.length,
+        });
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastOverloaded ?? new ModelOverloadedError("The Gemini model is temporarily busy.");
+}
+
+async function runTagQuestionsWithModel(
+  modelId: string,
+  fallbackUsed: boolean,
+  params: {
+    questions: Array<{ id: string; text: string }>;
+    syllabus: Syllabus;
+  },
+) {
+  const syllabusText = formatSyllabusCompact(params.syllabus);
+  const questionsBlock = params.questions
+    .map((q) => `- id: ${JSON.stringify(q.id)} | question: ${JSON.stringify(q.text.slice(0, 800))}`)
+    .join("\n");
+  const allowedIds = new Set(params.questions.map((q) => q.id));
+
+  try {
+    const thinkingConfig = buildThinkingConfig(modelId);
+    const response = await getClient().models.generateContent({
+      model: modelId,
+      contents: [
+        {
+          role: "user",
+          parts: [
+            {
+              text: [
+                "Syllabus units and topics (match ONLY exact topic names when confident):",
+                syllabusText,
+                "",
+                "Questions to tag:",
+                questionsBlock,
+              ].join("\n"),
+            },
+          ],
+        },
+      ],
+      config: {
+        systemInstruction: [
+          "You map extracted university exam questions to a provided syllabus.",
+          "STRICT ANTI-GUESSING RULES:",
+          "- Return one entry in tags for every input question id, using the exact id string.",
+          "- Match unit and topic ONLY to the exact provided syllabus unit number and short topic name when clearly matched.",
+          "- If a question is ambiguous or outside the syllabus, set unit and/or topic to null and add a brief reason.",
+          "- Never invent unit numbers or topic names.",
+          "- Output strictly JSON matching the provided schema.",
+        ].join("\n"),
+        responseMimeType: "application/json",
+        responseJsonSchema: TAG_QUESTIONS_JSON_SCHEMA,
+        temperature: 0,
+        maxOutputTokens: 4096,
+        ...(thinkingConfig ? { thinkingConfig } : {}),
+      },
+    });
+
+    const finishReason = response.candidates?.[0]?.finishReason ?? null;
+    const usage = extractUsage(response.usageMetadata);
+    if (finishReason === "MAX_TOKENS") {
+      throw new ModelOutputTruncatedError(
+        "Topic tagging output was cut off (MAX_TOKENS). Please retry.",
+      );
+    }
+
+    const raw = parseJsonResponse(response.text);
+    const tags = normalizeQuestionTagsOutput(raw, allowedIds);
+
+    logGeminiEvent("info", {
+      route: "tag-questions",
+      modelId,
+      finishReason,
+      questionCount: params.questions.length,
+      taggedCount: tags.filter((t) => t.unit !== null && t.topic !== null).length,
+      inputTokens: usage.inputTokens,
+      outputTokens: usage.outputTokens,
+    });
+
+    return {
+      data: { tags },
+      usage,
+      stopReason: finishReason,
+      modelId,
+      fallbackUsed,
+      provider: "gemini" as const,
+    };
+  } catch (err) {
+    if (err instanceof QuotaExceededError || err instanceof ModelOverloadedError || err instanceof ModelOutputParseError) {
+      throw err;
+    }
+    return rethrowIfQuotaError(err, {
+      route: "tag-questions",
+      modelId,
+      pageNumber: 0,
     });
   }
 }
