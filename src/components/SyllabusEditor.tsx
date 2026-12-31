@@ -1,6 +1,6 @@
 "use client";
 
-import { AlertTriangle, Plus, Trash2 } from "lucide-react";
+import { AlertTriangle, Check, GitMerge, Pencil, Plus, Trash2, X } from "lucide-react";
 import { useState } from "react";
 import { type ExamMode, type Syllabus, topicKey } from "@/lib/schemas";
 
@@ -11,6 +11,8 @@ interface SyllabusEditorProps {
   onToggleTopic: (key: string) => void;
   onToggleUnit: (unitNumber: number, checked: boolean) => void;
   onChangeSyllabus: (next: Syllabus) => void;
+  onRenameTopic: (unitNumber: number, oldName: string, newName: string) => void;
+  onMergeTopics: (unitNumber: number, sourceName: string, targetName: string, mergedName: string) => void;
 }
 
 export function SyllabusEditor({
@@ -20,8 +22,17 @@ export function SyllabusEditor({
   onToggleTopic,
   onToggleUnit,
   onChangeSyllabus,
+  onRenameTopic,
+  onMergeTopics,
 }: SyllabusEditorProps) {
   const [newTopics, setNewTopics] = useState<Record<number, string>>({});
+  const [editing, setEditing] = useState<{ unitNumber: number; index: number; value: string } | null>(null);
+  const [merging, setMerging] = useState<{
+    unitNumber: number;
+    sourceName: string;
+    targetName: string;
+    mergedName: string;
+  } | null>(null);
 
   function addTopic(unitNumber: number) {
     const name = (newTopics[unitNumber] ?? "").trim();
@@ -32,7 +43,7 @@ export function SyllabusEditor({
         u.unitNumber === unitNumber
           ? {
               ...u,
-              topics: [...u.topics, { name, unclear: false, unclearReason: null }],
+              topics: [...u.topics, { name: name.slice(0, 80), unclear: false, unclearReason: null }],
             }
           : u,
       ),
@@ -49,6 +60,25 @@ export function SyllabusEditor({
           : u,
       ),
     });
+    if (editing?.unitNumber === unitNumber && editing.index === index) setEditing(null);
+  }
+
+  function commitRename(unitNumber: number, oldName: string) {
+    const next = (editing?.value ?? "").trim().slice(0, 80);
+    setEditing(null);
+    if (!next || next === oldName) return;
+    onRenameTopic(unitNumber, oldName, next);
+  }
+
+  function commitMerge() {
+    if (!merging) return;
+    const finalName = merging.mergedName.trim().slice(0, 80) || merging.targetName;
+    if (!merging.targetName || merging.sourceName === merging.targetName) {
+      setMerging(null);
+      return;
+    }
+    onMergeTopics(merging.unitNumber, merging.sourceName, merging.targetName, finalName);
+    setMerging(null);
   }
 
   return (
@@ -75,9 +105,13 @@ export function SyllabusEditor({
 
       {examMode === "mid-term" ? (
         <p className="card-desc" style={{ marginBottom: 10 }}>
-          Tick the topics covered in your Mid-term (Units 1 and 2 are ticked by default).
+          Tick the topics covered in your Mid-term (Units 1 and 2 are ticked by default). Use Rename or Merge to clean up any topic.
         </p>
-      ) : null}
+      ) : (
+        <p className="card-desc" style={{ marginBottom: 10 }}>
+          Use Rename or Merge to combine or polish extracted topics. Linked questions update automatically.
+        </p>
+      )}
 
       {syllabus.units.map((unit) => {
         const unitKeys = unit.topics.map((t) => topicKey(unit.unitNumber, t.name));
@@ -85,7 +119,14 @@ export function SyllabusEditor({
         return (
           <div className="unit-box" key={unit.unitNumber}>
             <div className="unit-header">
-              <label style={{ display: "flex", alignItems: "center", gap: 8, cursor: examMode === "mid-term" ? "pointer" : "default" }}>
+              <label
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 8,
+                  cursor: examMode === "mid-term" ? "pointer" : "default",
+                }}
+              >
                 {examMode === "mid-term" ? (
                   <input
                     type="checkbox"
@@ -103,31 +144,164 @@ export function SyllabusEditor({
             <ul className="topic-list">
               {unit.topics.map((t, idx) => {
                 const key = topicKey(unit.unitNumber, t.name);
+                const isEditing = editing?.unitNumber === unit.unitNumber && editing.index === idx;
+                const isMergingThis =
+                  merging?.unitNumber === unit.unitNumber && merging.sourceName === t.name;
+                const otherTopics = unit.topics.filter((x) => x.name !== t.name);
+
                 return (
-                  <li className="topic-row" key={`${key}-${idx}`}>
-                    <label>
-                      {examMode === "mid-term" ? (
+                  <li key={`${key}-${idx}`} style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                    <div className="topic-row">
+                      {isEditing ? (
+                        <div style={{ display: "flex", flex: 1, gap: 6, alignItems: "center" }}>
+                          <input
+                            className="input"
+                            style={{ flex: 1, fontSize: "0.84rem", padding: "4px 8px" }}
+                            value={editing.value}
+                            maxLength={80}
+                            autoFocus
+                            onChange={(e) => setEditing({ ...editing, value: e.target.value })}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                commitRename(unit.unitNumber, t.name);
+                              } else if (e.key === "Escape") {
+                                setEditing(null);
+                              }
+                            }}
+                          />
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-sm"
+                            onClick={() => commitRename(unit.unitNumber, t.name)}
+                            aria-label="Save topic name"
+                          >
+                            <Check size={13} />
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-sm"
+                            onClick={() => setEditing(null)}
+                            aria-label="Cancel rename"
+                          >
+                            <X size={13} />
+                          </button>
+                        </div>
+                      ) : (
+                        <>
+                          <label>
+                            {examMode === "mid-term" ? (
+                              <input
+                                type="checkbox"
+                                checked={coveredTopicKeys.has(key)}
+                                onChange={() => onToggleTopic(key)}
+                              />
+                            ) : null}
+                            <span>{t.name}</span>
+                            {t.unclear ? (
+                              <span className="badge badge-warn" title={t.unclearReason ?? "Flagged for review"}>
+                                <AlertTriangle size={11} /> Unclear
+                              </span>
+                            ) : null}
+                          </label>
+                          <div style={{ display: "flex", alignItems: "center", gap: 2 }}>
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-sm"
+                              onClick={() =>
+                                setEditing({ unitNumber: unit.unitNumber, index: idx, value: t.name })
+                              }
+                              title="Rename topic"
+                              aria-label={`Rename ${t.name}`}
+                            >
+                              <Pencil size={13} />
+                            </button>
+                            {otherTopics.length > 0 ? (
+                              <button
+                                type="button"
+                                className="btn btn-ghost btn-sm"
+                                onClick={() => {
+                                  const firstTarget = otherTopics[0].name;
+                                  const combined = `${firstTarget} and ${t.name}`.slice(0, 80);
+                                  setMerging(
+                                    isMergingThis
+                                      ? null
+                                      : {
+                                          unitNumber: unit.unitNumber,
+                                          sourceName: t.name,
+                                          targetName: firstTarget,
+                                          mergedName: combined.length <= 80 ? combined : firstTarget,
+                                        },
+                                  );
+                                }}
+                                title="Merge into another topic"
+                                aria-label={`Merge ${t.name}`}
+                              >
+                                <GitMerge size={13} />
+                              </button>
+                            ) : null}
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-sm"
+                              onClick={() => removeTopic(unit.unitNumber, idx)}
+                              aria-label={`Remove ${t.name}`}
+                            >
+                              <Trash2 size={14} />
+                            </button>
+                          </div>
+                        </>
+                      )}
+                    </div>
+
+                    {isMergingThis ? (
+                      <div
+                        style={{
+                          display: "flex",
+                          flexWrap: "wrap",
+                          gap: 6,
+                          alignItems: "center",
+                          padding: "8px 10px",
+                          borderRadius: 6,
+                          background: "var(--surface-subtle)",
+                          border: "1px solid var(--border)",
+                          fontSize: "0.82rem",
+                        }}
+                      >
+                        <span className="muted-note">Merge into:</span>
+                        <select
+                          className="input"
+                          style={{ fontSize: "0.82rem", padding: "4px 8px" }}
+                          value={merging.targetName}
+                          onChange={(e) =>
+                            setMerging({
+                              ...merging,
+                              targetName: e.target.value,
+                              mergedName: e.target.value,
+                            })
+                          }
+                        >
+                          {otherTopics.map((ot) => (
+                            <option key={ot.name} value={ot.name}>
+                              {ot.name}
+                            </option>
+                          ))}
+                        </select>
                         <input
-                          type="checkbox"
-                          checked={coveredTopicKeys.has(key)}
-                          onChange={() => onToggleTopic(key)}
+                          className="input"
+                          style={{ flex: 1, minWidth: 160, fontSize: "0.82rem", padding: "4px 8px" }}
+                          value={merging.mergedName}
+                          maxLength={80}
+                          placeholder="Merged topic name"
+                          onChange={(e) => setMerging({ ...merging, mergedName: e.target.value })}
                         />
-                      ) : null}
-                      <span>{t.name}</span>
-                      {t.unclear ? (
-                        <span className="badge badge-warn" title={t.unclearReason ?? "Flagged for review"}>
-                          <AlertTriangle size={11} /> Unclear
-                        </span>
-                      ) : null}
-                    </label>
-                    <button
-                      type="button"
-                      className="btn btn-ghost btn-sm"
-                      onClick={() => removeTopic(unit.unitNumber, idx)}
-                      aria-label={`Remove ${t.name}`}
-                    >
-                      <Trash2 size={14} />
-                    </button>
+                        <button type="button" className="btn btn-primary btn-sm" onClick={commitMerge}>
+                          Merge
+                        </button>
+                        <button type="button" className="btn btn-ghost btn-sm" onClick={() => setMerging(null)}>
+                          Cancel
+                        </button>
+                      </div>
+                    ) : null}
                   </li>
                 );
               })}
@@ -139,6 +313,7 @@ export function SyllabusEditor({
                 className="input"
                 style={{ flex: 1, fontSize: "0.82rem", padding: "4px 8px" }}
                 placeholder="Add topic..."
+                maxLength={80}
                 value={newTopics[unit.unitNumber] ?? ""}
                 onChange={(e) => setNewTopics((prev) => ({ ...prev, [unit.unitNumber]: e.target.value }))}
                 onKeyDown={(e) => {

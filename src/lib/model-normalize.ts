@@ -28,6 +28,23 @@ export function shortenText(value: string, maxLen: number): { text: string; shor
   return { text: `${cut.replace(/[\s,;:.]+$/, "")}...`, shortened: true };
 }
 
+const VAGUE_TOPIC_RE =
+  /^(overview|levels?|importance|introduction|intro|basics?|types?|features?|concepts?|applications?|examples?|need|summary|fundamentals?|objectives?|outcomes?|scope|purpose|significance|characteristics|advantages?|disadvantages?|benefits?|limitations?)$/i;
+
+const EXCLUDED_ROW_RE =
+  /\b(guest\s+lecture|invited\s+talk|industry\s+lecture|seminar|workshop|lab\s+experiment|practical\s+list|assignment\s+\d*|text\s*book|reference\s+book|evaluation\s+scheme|assessment\s+rubric|grading\s+scheme|continuous\s+internal\s+assessment|course\s+outcome)\b/i;
+
+const NON_SYLLABUS_UNCLEAR_RE =
+  /\b(lab|experiment|practical|assignment|guest\s+lecture|text\s*book|reference|assessment|grading|evaluation|rubric|no\s+syllabus|non-syllabus|no\s+theory)\b/i;
+
+export function isVagueTopicName(name: string): boolean {
+  return VAGUE_TOPIC_RE.test(name.replace(/[:.,;!?]+$/g, "").trim());
+}
+
+export function isExcludedNonSyllabusTopic(name: string): boolean {
+  return EXCLUDED_ROW_RE.test(name);
+}
+
 export function splitLongTopicName(rawName: string): Array<{
   name: string;
   wasModified: boolean;
@@ -45,7 +62,7 @@ export function splitLongTopicName(rawName: string): Array<{
     .map((s) => s.replace(/^[-–—*\s]+/, "").replace(/[.,;:\s]+$/, "").trim())
     .filter(Boolean);
 
-  // Second pass: split any still-long chunk on commas / " and " only if it produces meaningful pieces
+  // Second pass: split any still-long chunk on commas, then merge tiny remnants back with neighbors
   const expanded: string[] = [];
   for (const part of parts) {
     if (part.length <= MAX_TOPIC_LENGTH) {
@@ -55,9 +72,19 @@ export function splitLongTopicName(rawName: string): Array<{
     const subParts = part
       .split(/\s*,\s*/)
       .map((s) => s.replace(/^and\s+/i, "").trim())
-      .filter((s) => s.length >= 3);
+      .filter((s) => s.length >= 2);
     if (subParts.length >= 2) {
-      expanded.push(...subParts);
+      // Merge short fragments (like "2NF", "3NF", "BCNF") back onto the preceding phrase while <= MAX_TOPIC_LENGTH
+      const coalesced: string[] = [];
+      for (const sp of subParts) {
+        const last = coalesced[coalesced.length - 1];
+        if (last && (sp.length <= 12 || isVagueTopicName(sp)) && `${last}, ${sp}`.length <= MAX_TOPIC_LENGTH) {
+          coalesced[coalesced.length - 1] = `${last}, ${sp}`;
+        } else {
+          coalesced.push(sp);
+        }
+      }
+      expanded.push(...coalesced);
     } else {
       expanded.push(part);
     }
@@ -108,7 +135,9 @@ export function normalizeSyllabusOutput(raw: unknown): Syllabus {
 
   if (Array.isArray(obj.unclearItems)) {
     for (const item of obj.unclearItems) {
-      if (typeof item === "string" && item.trim()) addUnclearItem(item);
+      if (typeof item === "string" && item.trim() && !NON_SYLLABUS_UNCLEAR_RE.test(item)) {
+        addUnclearItem(item);
+      }
     }
   }
 
@@ -135,6 +164,10 @@ export function normalizeSyllabusOutput(raw: unknown): Syllabus {
     }
 
     const rawTitle = typeof u.title === "string" && u.title.trim() ? u.title : `Unit ${unitNum}`;
+    // Skip any unit that is purely a guest lecture, lab, assignment, textbook, or assessment section
+    if (isExcludedNonSyllabusTopic(rawTitle) && !/\bunit\s*\d+/i.test(rawTitle)) {
+      continue;
+    }
     const titleResult = shortenText(rawTitle, MAX_UNIT_TITLE_LENGTH);
     if (titleResult.shortened) {
       addUnclearItem(`Unit ${unitNum} title was long and shortened — please review.`);
@@ -166,10 +199,15 @@ export function normalizeSyllabusOutput(raw: unknown): Syllabus {
       }
 
       if (!rawTopicName.trim()) continue;
+      // Drop standalone guest lecture / lab / assignment / textbook rows
+      if (isExcludedNonSyllabusTopic(rawTopicName)) continue;
 
       const splitItems = splitLongTopicName(rawTopicName);
       for (const piece of splitItems) {
         if (normalizedTopics.length >= MAX_TOPICS_PER_UNIT) break;
+        if (isExcludedNonSyllabusTopic(piece.name)) continue;
+        // Skip bare vague standalone words like "Overview", "Levels", "Importance"
+        if (isVagueTopicName(piece.name)) continue;
         const dedupeKey = piece.name.toLowerCase();
         if (seenNames.has(dedupeKey)) continue;
         seenNames.add(dedupeKey);

@@ -81,7 +81,7 @@ export function TopicsRanking({
           </span>
 
           {examMode === "term-end" ? (
-            <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: "0.82rem", color: "#475569", cursor: "pointer" }}>
+            <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: "0.82rem", color: "var(--text-muted)", cursor: "pointer" }}>
               <input
                 type="checkbox"
                 checked={includeMidTermInTermEnd}
@@ -135,7 +135,7 @@ export function TopicsRanking({
                 <span className="rank-num">{index + 1}</span>
                 <div>
                   <div>{topic.topic}</div>
-                  <div style={{ fontSize: "0.78rem", color: "#64748b", fontWeight: 400 }}>
+                  <div className="rank-sub">
                     {topic.unit !== null ? `Unit ${topic.unit}` : "Unit unassigned"} • {topic.questionCount}{" "}
                     {topic.questionCount === 1 ? "question" : "questions"}
                   </div>
@@ -185,7 +185,7 @@ export function TopicsRanking({
       )}
 
       {result.excludedCount > 0 ? (
-        <div style={{ fontSize: "0.8rem", color: "#64748b", marginTop: 8 }}>
+        <div className="muted-note" style={{ fontSize: "0.8rem", marginTop: 8 }}>
           {result.excludedCount} {result.excludedCount === 1 ? "question" : "questions"} hidden by current Mid-term topic checkboxes.
         </div>
       ) : null}

@@ -46,6 +46,7 @@ export function createSampleBundle(): SampleBundle {
         title: "ER Modeling & Relational Foundations",
         topics: [
           { name: "Three-Schema Architecture & Data Independence", unclear: false, unclearReason: null },
+          { name: "Data Models & Database System Users", unclear: false, unclearReason: null },
           { name: "ER and Enhanced ER Diagrams", unclear: false, unclearReason: null },
           { name: "Keys & Integrity Constraints", unclear: false, unclearReason: null },
           { name: "ER-to-Relational Schema Mapping", unclear: false, unclearReason: null },
@@ -57,6 +58,7 @@ export function createSampleBundle(): SampleBundle {
         topics: [
           { name: "Relational Algebra Operations", unclear: false, unclearReason: null },
           { name: "SQL Joins, Aggregation & Subqueries", unclear: false, unclearReason: null },
+          { name: "Views, Triggers & Integrity Enforcement", unclear: false, unclearReason: null },
           { name: "Functional Dependencies & Closure", unclear: false, unclearReason: null },
           { name: "Normal Forms (1NF, 2NF, 3NF, BCNF)", unclear: false, unclearReason: null },
         ],
@@ -67,6 +69,7 @@ export function createSampleBundle(): SampleBundle {
         topics: [
           { name: "ACID Properties & Transaction States", unclear: false, unclearReason: null },
           { name: "Conflict Serializability & Precedence Graph", unclear: false, unclearReason: null },
+          { name: "Recoverability & Cascadeless Schedules", unclear: false, unclearReason: null },
           { name: "Two-Phase Locking (2PL) & Deadlocks", unclear: false, unclearReason: null },
           { name: "Timestamp Ordering & MVCC", unclear: false, unclearReason: null },
         ],
@@ -75,6 +78,7 @@ export function createSampleBundle(): SampleBundle {
         unitNumber: 4,
         title: "Indexing, Hashing & Crash Recovery",
         topics: [
+          { name: "Disk Storage & File Organization", unclear: false, unclearReason: null },
           { name: "B-Trees and B+ Trees", unclear: false, unclearReason: null },
           { name: "Static & Extendible Hashing", unclear: false, unclearReason: null },
           { name: "Query Optimization & Cost Estimation", unclear: false, unclearReason: null },

@@ -43,6 +43,7 @@ import { PagePreviewModal } from "./PagePreviewModal";
 import { QuestionsEditor } from "./QuestionsEditor";
 import { SyllabusEditor } from "./SyllabusEditor";
 import { TopicsRanking } from "./TopicsRanking";
+import { ThemeToggle } from "./ThemeToggle";
 
 interface ServerConfig {
   uploadsEnabled: boolean;
@@ -135,6 +136,7 @@ export function StudyPlannerApp() {
 
   const [busyMessage, setBusyMessage] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [quotaBanner, setQuotaBanner] = useState<string | null>(null);
   const [skippedFiles, setSkippedFiles] = useState<SkippedFile[]>([]);
   const [pendingUpload, setPendingUpload] = useState<{
     pdfs: File[];
@@ -145,10 +147,17 @@ export function StudyPlannerApp() {
 
   const [highlightedQuestionId, setHighlightedQuestionId] = useState<string | null>(null);
   const [preview, setPreview] = useState<{ title: string; subtitle?: string; dataUrl: string } | null>(null);
+  const [inFlightSyllabusPage, setInFlightSyllabusPage] = useState<number | null>(null);
+  const [inFlightPaperPage, setInFlightPaperPage] = useState<{ paperId: string; pageNumber: number } | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
+  const resultsRef = useRef<HTMLElement | null>(null);
+  const syllabusSkippedRef = useRef<Set<number>>(new Set());
+  const paperSkippedRef = useRef<Set<string>>(new Set());
   const syllabusInputRef = useRef<HTMLInputElement | null>(null);
   const paperInputRef = useRef<HTMLInputElement | null>(null);
+
+  const paperPageKey = (paperId: string, pageNumber: number) => `${paperId}::${pageNumber}`;
 
   useEffect(() => {
     fetch("/api/config")
@@ -180,10 +189,13 @@ export function StudyPlannerApp() {
   function handleLoadSample() {
     const sample = createSampleBundle();
     setErrorBanner(null);
+    setQuotaBanner(null);
     setSkippedFiles([]);
     setPendingUpload(null);
     setBusyMessage(null);
     setIsSampleMode(true);
+    syllabusSkippedRef.current.clear();
+    paperSkippedRef.current.clear();
     setSyllabus(sample.syllabus);
     setSyllabusPages([]);
     setCoveredTopicKeys(defaultCoveredKeys(sample.syllabus));
@@ -191,11 +203,18 @@ export function StudyPlannerApp() {
     setQuestions(sample.questions);
     setUsage({ inputTokens: 0, outputTokens: 0, totalTokens: 0 });
     setActiveTab("rankings");
+    window.setTimeout(() => {
+      resultsRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+    }, 60);
   }
 
   function handleReset() {
     abortRef.current?.abort();
     setIsSampleMode(false);
+    syllabusSkippedRef.current.clear();
+    paperSkippedRef.current.clear();
+    setInFlightSyllabusPage(null);
+    setInFlightPaperPage(null);
     setSyllabus(null);
     setSyllabusPages([]);
     setCoveredTopicKeys(new Set());
@@ -225,6 +244,7 @@ export function StudyPlannerApp() {
       setBusyMessage("Rendering syllabus PDF pages in browser...");
       const rendered = await renderPdfToJpegs(file, UPLOAD_LIMITS.syllabusMaxPages);
       setIsSampleMode(false);
+      syllabusSkippedRef.current.clear();
       setSyllabusPages(
         rendered.map((p) => ({ ...p, rotation: 0, extracted: false, error: null })),
       );
@@ -252,7 +272,12 @@ export function StudyPlannerApp() {
     }
   }
 
-  async function waitWithCountdown(ms: number, nextLabel: string, signal: AbortSignal) {
+  async function waitWithCountdown(
+    ms: number,
+    nextLabel: string,
+    signal: AbortSignal,
+    shouldCancelWait?: () => boolean,
+  ) {
     const end = Date.now() + ms;
     while (Date.now() < end) {
       if (signal.aborted) {
@@ -260,9 +285,12 @@ export function StudyPlannerApp() {
         err.name = "AbortError";
         throw err;
       }
+      if (shouldCancelWait?.()) {
+        return;
+      }
       const remainingSec = Math.ceil((end - Date.now()) / 1000);
       setBusyMessage(`Pacing free-tier rate limit: waiting ${remainingSec}s before ${nextLabel}...`);
-      const step = Math.min(500, end - Date.now());
+      const step = Math.min(300, end - Date.now());
       await new Promise<void>((resolve, reject) => {
         const timer = window.setTimeout(resolve, step);
         const onAbort = () => {
@@ -290,19 +318,28 @@ export function StudyPlannerApp() {
     let failedCount = 0;
     try {
       for (const page of pendingPages) {
+        // Check live skip ref before waiting or sending
+        if (syllabusSkippedRef.current.has(page.pageNumber)) continue;
+
         if (done > 0 && config.recommendedDelayMs > 0) {
           await waitWithCountdown(
             config.recommendedDelayMs,
             `syllabus page ${page.pageNumber} (${done + 1}/${pendingPages.length})`,
             controller.signal,
+            () => syllabusSkippedRef.current.has(page.pageNumber),
           );
         }
+
+        // Re-check live skip ref after pacing countdown
+        if (syllabusSkippedRef.current.has(page.pageNumber)) continue;
+
         done += 1;
         setBusyMessage(`Extracting syllabus page ${page.pageNumber} (${done}/${pendingPages.length})...`);
         const blob = await dataUrlToBlob(page.dataUrl);
 
         const outcome = await runWithPageRetry<{
-          data: Syllabus;
+          skippedByUser?: boolean;
+          data?: Syllabus;
           usage?: TokenUsage;
         }>({
           maxRetries: 2,
@@ -316,9 +353,15 @@ export function StudyPlannerApp() {
                 ? `retrying syllabus page ${page.pageNumber} on fallback model (attempt ${nextAttempt}/3)`
                 : `retrying syllabus page ${page.pageNumber} (attempt ${nextAttempt}/3)`,
               sig,
+              () => syllabusSkippedRef.current.has(page.pageNumber),
             );
           },
           execute: async (_attempt, preferFallback) => {
+            // Final live skip check right before every fetch (initial or retry)
+            if (syllabusSkippedRef.current.has(page.pageNumber)) {
+              return { ok: true, value: { skippedByUser: true } };
+            }
+
             const form = new FormData();
             form.append("file", new File([blob], `syllabus-p${page.pageNumber}.jpg`, { type: "image/jpeg" }));
             form.append("pageNumber", String(page.pageNumber));
@@ -334,21 +377,26 @@ export function StudyPlannerApp() {
               form.append("existingUnitsSummary", summary.slice(0, 3800));
             }
 
-            const res = await fetch("/api/extract-syllabus", {
-              method: "POST",
-              body: form,
-              signal: controller.signal,
-            });
-            const payload = await res.json().catch(() => ({}));
-            if (!res.ok) {
-              return {
-                ok: false,
-                status: res.status,
-                code: typeof payload.code === "string" ? payload.code : null,
-                error: typeof payload.error === "string" ? payload.error : null,
-              };
+            setInFlightSyllabusPage(page.pageNumber);
+            try {
+              const res = await fetch("/api/extract-syllabus", {
+                method: "POST",
+                body: form,
+                signal: controller.signal,
+              });
+              const payload = await res.json().catch(() => ({}));
+              if (!res.ok) {
+                return {
+                  ok: false,
+                  status: res.status,
+                  code: typeof payload.code === "string" ? payload.code : null,
+                  error: typeof payload.error === "string" ? payload.error : null,
+                };
+              }
+              return { ok: true, value: payload as { data: Syllabus; usage?: TokenUsage } };
+            } finally {
+              setInFlightSyllabusPage(null);
             }
-            return { ok: true, value: payload as { data: Syllabus; usage?: TokenUsage } };
           },
         });
 
@@ -359,10 +407,14 @@ export function StudyPlannerApp() {
             ),
           );
           if (outcome.isQuota) {
-            setErrorBanner(outcome.error);
+            setQuotaBanner(outcome.error);
             break;
           }
           failedCount += 1;
+          continue;
+        }
+
+        if (outcome.value.skippedByUser || !outcome.value.data) {
           continue;
         }
 
@@ -406,19 +458,30 @@ export function StudyPlannerApp() {
         setErrorBanner("Syllabus extraction stopped unexpectedly. Your completed pages are kept.");
       }
     } finally {
+      setInFlightSyllabusPage(null);
       abortRef.current = null;
     }
   }
 
   function handleToggleSkipSyllabusPage(pageNumber: number) {
+    // Update ref synchronously BEFORE React re-renders so the running loop sees it immediately
+    const wasSkipped = syllabusSkippedRef.current.has(pageNumber);
+    if (wasSkipped) syllabusSkippedRef.current.delete(pageNumber);
+    else syllabusSkippedRef.current.add(pageNumber);
+
     setSyllabusPages((prev) =>
       prev.map((pg) =>
-        pg.pageNumber === pageNumber ? { ...pg, skipped: !pg.skipped, error: null } : pg,
+        pg.pageNumber === pageNumber ? { ...pg, skipped: !wasSkipped, error: null } : pg,
       ),
     );
   }
 
   function handleToggleSkipPaperPage(paperId: string, pageNumber: number) {
+    const key = paperPageKey(paperId, pageNumber);
+    const wasSkipped = paperSkippedRef.current.has(key);
+    if (wasSkipped) paperSkippedRef.current.delete(key);
+    else paperSkippedRef.current.add(key);
+
     setPapers((prev) =>
       prev.map((p) =>
         p.id !== paperId
@@ -426,7 +489,7 @@ export function StudyPlannerApp() {
           : {
               ...p,
               pages: p.pages.map((pg) =>
-                pg.pageNumber === pageNumber ? { ...pg, skipped: !pg.skipped, error: null } : pg,
+                pg.pageNumber === pageNumber ? { ...pg, skipped: !wasSkipped, error: null } : pg,
               ),
             },
       ),
@@ -619,6 +682,19 @@ export function StudyPlannerApp() {
   }
 
   function handleRemovePaperPage(paperId: string, pageNumber: number) {
+    const target = papers.find((p) => p.id === paperId);
+    if (target) {
+      for (const pg of target.pages) {
+        paperSkippedRef.current.delete(paperPageKey(paperId, pg.pageNumber));
+      }
+      target.pages
+        .filter((pg) => pg.pageNumber !== pageNumber)
+        .forEach((pg, idx) => {
+          if (pg.skipped) {
+            paperSkippedRef.current.add(paperPageKey(paperId, idx + 1));
+          }
+        });
+    }
     setPapers((prev) =>
       prev
         .map((p) =>
@@ -679,22 +755,30 @@ export function StudyPlannerApp() {
         if (stoppedForQuota) break;
         let prevHint = "";
         for (const pg of paper.pages) {
+          const pKey = paperPageKey(paper.id, pg.pageNumber);
           const shouldProcess = onlyFailed
-            ? !pg.extracted && !pg.skipped && Boolean(pg.error)
-            : !pg.extracted && !pg.skipped;
+            ? !pg.extracted && !paperSkippedRef.current.has(pKey) && Boolean(pg.error)
+            : !pg.extracted && !paperSkippedRef.current.has(pKey);
           if (!shouldProcess) continue;
+
           if (done > 0 && config.recommendedDelayMs > 0) {
             await waitWithCountdown(
               config.recommendedDelayMs,
               `${paper.label} page ${pg.pageNumber} (${done + 1}/${pendingTotal})`,
               controller.signal,
+              () => paperSkippedRef.current.has(pKey),
             );
           }
+
+          // Re-check live skip ref after pacing countdown
+          if (paperSkippedRef.current.has(pKey)) continue;
+
           done += 1;
           setBusyMessage(`Extracting ${paper.label} — page ${pg.pageNumber} (${done}/${pendingTotal})...`);
 
           const blob = await dataUrlToBlob(pg.dataUrl);
           const outcome = await runWithPageRetry<{
+            skippedByUser?: boolean;
             data?: {
               questions?: Array<
                 Omit<QuestionRecord, "id" | "paperId" | "paperLabel" | "paperType" | "pageNumber">
@@ -713,9 +797,15 @@ export function StudyPlannerApp() {
                   ? `retrying ${paper.label} p.${pg.pageNumber} on fallback model (attempt ${nextAttempt}/3)`
                   : `retrying ${paper.label} p.${pg.pageNumber} (attempt ${nextAttempt}/3)`,
                 sig,
+                () => paperSkippedRef.current.has(pKey),
               );
             },
             execute: async (_attempt, preferFallback) => {
+              // Final live skip check right before every fetch (initial or retry)
+              if (paperSkippedRef.current.has(pKey)) {
+                return { ok: true, value: { skippedByUser: true } };
+              }
+
               const form = new FormData();
               form.append("file", new File([blob], `${paper.id}-p${pg.pageNumber}.jpg`, { type: "image/jpeg" }));
               form.append("paperLabel", paper.label);
@@ -726,21 +816,26 @@ export function StudyPlannerApp() {
               if (preferFallback) form.append("preferFallback", "1");
               if (prevHint) form.append("previousQuestionHint", prevHint);
 
-              const res = await fetch("/api/extract-paper-page", {
-                method: "POST",
-                body: form,
-                signal: controller.signal,
-              });
-              const payload = await res.json().catch(() => ({}));
-              if (!res.ok) {
-                return {
-                  ok: false,
-                  status: res.status,
-                  code: typeof payload.code === "string" ? payload.code : null,
-                  error: typeof payload.error === "string" ? payload.error : null,
-                };
+              setInFlightPaperPage({ paperId: paper.id, pageNumber: pg.pageNumber });
+              try {
+                const res = await fetch("/api/extract-paper-page", {
+                  method: "POST",
+                  body: form,
+                  signal: controller.signal,
+                });
+                const payload = await res.json().catch(() => ({}));
+                if (!res.ok) {
+                  return {
+                    ok: false,
+                    status: res.status,
+                    code: typeof payload.code === "string" ? payload.code : null,
+                    error: typeof payload.error === "string" ? payload.error : null,
+                  };
+                }
+                return { ok: true, value: payload };
+              } finally {
+                setInFlightPaperPage(null);
               }
-              return { ok: true, value: payload };
             },
           });
 
@@ -758,11 +853,16 @@ export function StudyPlannerApp() {
               ),
             );
             if (outcome.isQuota) {
-              setErrorBanner(outcome.error);
+              setQuotaBanner(outcome.error);
               stoppedForQuota = true;
               break;
             }
             failedCount += 1;
+            prevHint = "";
+            continue;
+          }
+
+          if (outcome.value.skippedByUser) {
             prevHint = "";
             continue;
           }
@@ -815,11 +915,20 @@ export function StudyPlannerApp() {
         setErrorBanner("Past-paper extraction stopped unexpectedly. Your completed pages are kept.");
       }
     } finally {
+      setInFlightPaperPage(null);
       abortRef.current = null;
     }
   }
 
   function handleSkipAllFailed() {
+    for (const pg of syllabusPages) {
+      if (!pg.extracted && pg.error) syllabusSkippedRef.current.add(pg.pageNumber);
+    }
+    for (const p of papers) {
+      for (const pg of p.pages) {
+        if (!pg.extracted && pg.error) paperSkippedRef.current.add(paperPageKey(p.id, pg.pageNumber));
+      }
+    }
     setSyllabusPages((prev) =>
       prev.map((pg) => (!pg.extracted && pg.error ? { ...pg, skipped: true, error: null } : pg)),
     );
@@ -889,6 +998,75 @@ export function StudyPlannerApp() {
     });
   }
 
+  function handleRenameTopic(unitNumber: number, oldName: string, newName: string) {
+    setSyllabus((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        units: prev.units.map((u) =>
+          u.unitNumber !== unitNumber
+            ? u
+            : {
+                ...u,
+                topics: u.topics.map((t) =>
+                  t.name === oldName ? { ...t, name: newName, unclear: false, unclearReason: null } : t,
+                ),
+              },
+        ),
+      };
+    });
+    const oldKey = topicKey(unitNumber, oldName);
+    const newKey = topicKey(unitNumber, newName);
+    setCoveredTopicKeys((prev) => {
+      if (!prev.has(oldKey)) return prev;
+      const next = new Set(prev);
+      next.delete(oldKey);
+      next.add(newKey);
+      return next;
+    });
+    setQuestions((prev) =>
+      prev.map((q) => (q.unit === unitNumber && q.topic === oldName ? { ...q, topic: newName } : q)),
+    );
+  }
+
+  function handleMergeTopics(unitNumber: number, sourceName: string, targetName: string, mergedName: string) {
+    setSyllabus((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        units: prev.units.map((u) => {
+          if (u.unitNumber !== unitNumber) return u;
+          const nextTopics = u.topics
+            .filter((t) => t.name !== sourceName)
+            .map((t) =>
+              t.name === targetName
+                ? { ...t, name: mergedName, unclear: false, unclearReason: null }
+                : t,
+            );
+          return { ...u, topics: nextTopics };
+        }),
+      };
+    });
+    const srcKey = topicKey(unitNumber, sourceName);
+    const tgtKey = topicKey(unitNumber, targetName);
+    const newKey = topicKey(unitNumber, mergedName);
+    setCoveredTopicKeys((prev) => {
+      const wasCovered = prev.has(srcKey) || prev.has(tgtKey);
+      const next = new Set(prev);
+      next.delete(srcKey);
+      next.delete(tgtKey);
+      if (wasCovered) next.add(newKey);
+      return next;
+    });
+    setQuestions((prev) =>
+      prev.map((q) =>
+        q.unit === unitNumber && (q.topic === sourceName || q.topic === targetName)
+          ? { ...q, topic: mergedName }
+          : q,
+      ),
+    );
+  }
+
   function handleAddManualQuestion() {
     const firstPaper = papers[0];
     if (!firstPaper) return;
@@ -936,7 +1114,7 @@ export function StudyPlannerApp() {
       <header className="header">
         <div className="brand">
           <h1>
-            <BookOpen size={24} color="#3730a3" />
+            <BookOpen size={24} className="brand-icon" />
             Study Planner
           </h1>
           <p>Extract past-paper questions with AI vision, edit flagged items, and rank high-value topics.</p>
@@ -960,6 +1138,8 @@ export function StudyPlannerApp() {
             </button>
           </div>
 
+          <ThemeToggle />
+
           <button type="button" className="btn btn-primary" onClick={handleLoadSample}>
             <Sparkles size={15} /> Try sample
           </button>
@@ -971,6 +1151,55 @@ export function StudyPlannerApp() {
           ) : null}
         </div>
       </header>
+
+      {!isSampleMode && !syllabus && papers.length === 0 && syllabusPages.length === 0 ? (
+        <section
+          className="card"
+          style={{
+            background: "var(--accent-soft)",
+            borderColor: "var(--accent-border)",
+            display: "flex",
+            flexWrap: "wrap",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 16,
+          }}
+        >
+          <div style={{ flex: 1, minWidth: 240 }}>
+            <h2 style={{ margin: "0 0 4px", fontSize: "1.18rem", fontWeight: 700, color: "var(--accent-text)" }}>
+              Start instantly with sample data
+            </h2>
+            <p style={{ margin: 0, fontSize: "0.9rem", color: "var(--text-muted)" }}>
+              No login, no file upload, and uses <strong>zero AI quota</strong>. Opens preloaded DBMS Mid-term &amp; Term-end papers with topic rankings right away.
+            </p>
+          </div>
+          <button
+            type="button"
+            className="btn btn-primary"
+            style={{ padding: "11px 22px", fontSize: "0.96rem" }}
+            onClick={handleLoadSample}
+          >
+            <Sparkles size={17} /> Try sample
+          </button>
+        </section>
+      ) : null}
+
+      {quotaBanner ? (
+        <div className="banner banner-warn">
+          <AlertTriangle size={18} style={{ flexShrink: 0, marginTop: 2 }} />
+          <div style={{ flex: 1 }}>
+            <strong>Uploads are temporarily unavailable.</strong> {quotaBanner}
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 8 }}>
+              <button type="button" className="btn btn-primary btn-sm" onClick={handleLoadSample}>
+                <Sparkles size={14} /> Try sample
+              </button>
+              <button type="button" className="btn btn-sm" onClick={() => setQuotaBanner(null)}>
+                Dismiss
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
 
       {!config.uploadsEnabled ? (
         <div className="banner banner-warn">
@@ -1090,7 +1319,7 @@ export function StudyPlannerApp() {
         <div className="stat-card">
           <div className="stat-label">Past Papers</div>
           <div className="stat-value">
-            {papers.length} <span style={{ fontSize: "0.85rem", fontWeight: 500, color: "#64748b" }}>/ {UPLOAD_LIMITS.maxPapers}</span>
+            {papers.length} <span className="stat-muted">/ {UPLOAD_LIMITS.maxPapers}</span>
           </div>
           <div className="stat-sub">
             {totalPaperPages} / {UPLOAD_LIMITS.maxTotalPaperPages} pages total
@@ -1135,9 +1364,9 @@ export function StudyPlannerApp() {
           </p>
 
           <label className={`upload-zone ${!config.uploadsEnabled ? "disabled" : ""}`}>
-            <FileUp size={20} color="#3730a3" />
+            <FileUp size={20} className="upload-icon" />
             <span style={{ fontWeight: 600, fontSize: "0.9rem" }}>Choose Syllabus PDF</span>
-            <span style={{ fontSize: "0.78rem", color: "#64748b" }}>Processed in memory only</span>
+            <span className="muted-note">Processed in memory only</span>
             <input
               ref={syllabusInputRef}
               type="file"
@@ -1147,7 +1376,7 @@ export function StudyPlannerApp() {
               onChange={(e) => handleSyllabusUpload(e.target.files?.[0])}
             />
           </label>
-          <p style={{ margin: "8px 0 0", fontSize: "0.76rem", color: "#64748b" }}>
+          <p className="muted-note" style={{ margin: "8px 0 0" }}>
             Uploaded files are sent to Google&apos;s Gemini API for processing and are not stored by this app. On the free tier, submitted files and responses may be used to improve Google products and read by human reviewers — avoid sensitive or personal data.
           </p>
 
@@ -1175,7 +1404,7 @@ export function StudyPlannerApp() {
                     >
                       <RotateCcw size={14} />
                     </button>
-                    <span style={{ fontSize: "0.74rem", color: "#64748b" }}>p.{pg.pageNumber}</span>
+                    <span className="muted-note">p.{pg.pageNumber}</span>
                     <button
                       type="button"
                       className="btn btn-ghost btn-sm"
@@ -1189,26 +1418,27 @@ export function StudyPlannerApp() {
                     <span>
                       {pg.extracted ? (
                         pg.unitsFound === 0 ? (
-                          <span style={{ color: "#64748b", fontWeight: 600 }}>No units</span>
+                          <span className="status-muted">No units</span>
                         ) : (
-                          <span style={{ color: "#065f46", fontWeight: 600 }}>Extracted</span>
+                          <span className="status-ok">Extracted</span>
                         )
+                      ) : inFlightSyllabusPage === pg.pageNumber ? (
+                        <span className="status-muted">Extracting…</span>
                       ) : pg.skipped ? (
-                        <span style={{ color: "#64748b", fontWeight: 600 }}>Skipped</span>
+                        <span className="status-muted">Skipped</span>
                       ) : pg.error ? (
-                        <span style={{ color: "#991b1b", fontWeight: 600 }} title={pg.error}>
+                        <span className="status-err" title={pg.error}>
                           Error
                         </span>
                       ) : (
                         "Pending"
                       )}
                     </span>
-                    {!pg.extracted ? (
+                    {!pg.extracted && inFlightSyllabusPage !== pg.pageNumber ? (
                       <button
                         type="button"
                         className="btn btn-ghost btn-sm"
                         style={{ padding: "1px 6px", fontSize: "0.72rem" }}
-                        disabled={Boolean(busyMessage)}
                         onClick={() => handleToggleSkipSyllabusPage(pg.pageNumber)}
                       >
                         {pg.skipped ? "Unskip" : "Skip"}
@@ -1243,9 +1473,9 @@ export function StudyPlannerApp() {
           </p>
 
           <label className={`upload-zone ${!config.uploadsEnabled ? "disabled" : ""}`}>
-            <FileUp size={20} color="#3730a3" />
+            <FileUp size={20} className="upload-icon" />
             <span style={{ fontWeight: 600, fontSize: "0.9rem" }}>Add Past Papers (PDFs or photos)</span>
-            <span style={{ fontSize: "0.78rem", color: "#64748b" }}>
+            <span className="muted-note">
               Each PDF becomes its own paper; for multiple photos, we&apos;ll ask how to group them
             </span>
             <input
@@ -1258,7 +1488,7 @@ export function StudyPlannerApp() {
               onChange={(e) => handlePaperFilesUpload(e.target.files)}
             />
           </label>
-          <p style={{ margin: "8px 0 0", fontSize: "0.76rem", color: "#64748b" }}>
+          <p className="muted-note" style={{ margin: "8px 0 0" }}>
             Uploaded files are sent to Google&apos;s Gemini API for processing and are not stored by this app. On the free tier, submitted files and responses may be used to improve Google products and read by human reviewers — avoid sensitive or personal data.
           </p>
         </section>
@@ -1353,23 +1583,29 @@ export function StudyPlannerApp() {
                       <span>
                         p.{pg.pageNumber} ·{" "}
                         {pg.extracted ? (
-                          <span style={{ color: "#065f46", fontWeight: 600 }}>Extracted</span>
+                          <span className="status-ok">Extracted</span>
+                        ) : inFlightPaperPage?.paperId === paper.id &&
+                          inFlightPaperPage?.pageNumber === pg.pageNumber ? (
+                          <span className="status-muted">Extracting…</span>
                         ) : pg.skipped ? (
-                          <span style={{ color: "#64748b", fontWeight: 600 }}>Skipped</span>
+                          <span className="status-muted">Skipped</span>
                         ) : pg.error ? (
-                          <span style={{ color: "#991b1b", fontWeight: 600 }} title={pg.error}>
+                          <span className="status-err" title={pg.error}>
                             Error
                           </span>
                         ) : (
                           "Pending"
                         )}
                       </span>
-                      {!pg.extracted ? (
+                      {!pg.extracted &&
+                      !(
+                        inFlightPaperPage?.paperId === paper.id &&
+                        inFlightPaperPage?.pageNumber === pg.pageNumber
+                      ) ? (
                         <button
                           type="button"
                           className="btn btn-ghost btn-sm"
                           style={{ padding: "1px 6px", fontSize: "0.72rem" }}
-                          disabled={Boolean(busyMessage)}
                           onClick={() => handleToggleSkipPaperPage(paper.id, pg.pageNumber)}
                         >
                           {pg.skipped ? "Unskip" : "Skip"}
@@ -1385,7 +1621,7 @@ export function StudyPlannerApp() {
       ) : null}
 
       {/* Main Results Workspace */}
-      <section className="card">
+      <section className="card" ref={resultsRef}>
         <div className="tabs" role="tablist">
           <button
             type="button"
@@ -1448,6 +1684,8 @@ export function StudyPlannerApp() {
             onToggleTopic={handleToggleTopic}
             onToggleUnit={handleToggleUnit}
             onChangeSyllabus={setSyllabus}
+            onRenameTopic={handleRenameTopic}
+            onMergeTopics={handleMergeTopics}
           />
         ) : (
           <div className="empty-state">
@@ -1481,26 +1719,14 @@ export function StudyPlannerApp() {
               </button>
             </div>
             <div style={{ padding: 18 }}>
-              <p style={{ margin: "0 0 10px", fontSize: "0.9rem", color: "#334155" }}>
+              <p className="modal-copy">
                 You selected <strong>{pendingUpload.images.length} images</strong>
                 {pendingUpload.pdfs.length > 0
                   ? ` (plus ${pendingUpload.pdfs.length} ${pendingUpload.pdfs.length === 1 ? "PDF, which will be its own paper" : "PDFs, each its own paper"})`
                   : ""}
                 . How should the images be added?
               </p>
-              <ul
-                style={{
-                  margin: "0 0 16px",
-                  padding: "8px 12px 8px 28px",
-                  background: "#f8fafc",
-                  border: "1px solid #e2e8f0",
-                  borderRadius: 8,
-                  fontSize: "0.82rem",
-                  color: "#475569",
-                  maxHeight: 150,
-                  overflowY: "auto",
-                }}
-              >
+              <ul className="modal-file-list">
                 {pendingUpload.images.map((img) => (
                   <li key={img.name}>{img.name}</li>
                 ))}

@@ -141,7 +141,7 @@ function rethrowIfQuotaError(err: unknown, meta?: { route: string; modelId: stri
     const retryAfterSec = parseRetrySeconds(raw);
     const isDaily = lower.includes("per day") || lower.includes("daily") || lower.includes("rpd");
     const msg = isDaily
-      ? "Gemini API free-tier daily quota reached. Your already-extracted pages are saved in this tab — resume tomorrow (after midnight Pacific Time) or click Try sample."
+      ? "Uploads are temporarily unavailable because today's free-tier AI quota has been used up. Your completed pages are kept — try the sample dataset (no upload or AI quota needed) or check back after the daily quota resets."
       : `Gemini API free-tier rate limit reached. Wait about ${retryAfterSec}s and click Resume to continue with pending pages, or click Try sample.`;
     throw new QuotaExceededError(msg, retryAfterSec);
   }
@@ -381,15 +381,16 @@ async function runExtractSyllabusWithModel(
         systemInstruction: [
           "You extract university exam syllabus structure from page images.",
           "STRICT RULES:",
-          "- Extract ONLY theory syllabus units, titles, and topics visibly written on the page.",
-          "- If this page contains ONLY lab experiments, practical lists, textbooks, reference books, course outcomes, assessment/grading rubrics, or administrative details (no theory syllabus units/topics), return {\"subjectTitle\": null, \"units\": [], \"unclearItems\": []}.",
-          "- Ignore lab/textbook/reference/assessment sections even if they share a page with theory units.",
-          "- Split syllabus paragraphs, table cells, or comma/semicolon-separated sentences into separate short, specific topics (for example: 'ER model', 'weak entity sets', 'normalization').",
-          "- Each topic name MUST be under 80 characters. NEVER put an entire unit paragraph into one topic name.",
+          "- Extract ONLY theory syllabus units, titles, and meaningful exam-level topics visibly written on the page.",
+          "- Aim for about 5 to 10 cohesive, exam-level topics per unit — merge related fragments and sub-items with their parent context (for example: 'Three-level architecture and mappings', 'Data independence', 'Data models', 'ER model and constraints').",
+          "- NEVER output vague standalone topic names like 'Overview', 'Levels', 'Importance', 'Introduction', 'Basics', 'Types', 'Features', 'Concepts', 'Applications', 'Examples', 'Need', or 'Summary'. Combine them with the actual subject term they describe, or omit if they carry no exam topic.",
+          "- Each topic name MUST be under 80 characters. NEVER dump an entire unit paragraph into one topic name.",
+          "- EXCLUDE guest lecture rows, industry talks, seminar rows, lab experiments, practical lists, assignments, textbooks, reference books, course outcomes, assessment/grading rubrics, and administrative details — even if they share a page with theory units.",
+          "- If this page contains ONLY lab experiments, assignments, guest lectures, textbooks, references, assessment/grading rubrics, or administrative details (no theory syllabus units/topics), return {\"subjectTitle\": null, \"units\": [], \"unclearItems\": []}. Do NOT add any unclearItems warnings for non-syllabus pages.",
           "- Unit titles must be concise (under 120 characters).",
           "- If a unit continues from an earlier page without repeating its header, use the matching unitNumber from the context provided.",
           "- NEVER guess or invent missing text, unit numbers, or topics.",
-          "- If any line or word is blurry, cut off, or ambiguous, mark unclear: true with a brief unclearReason and also list it in unclearItems.",
+          "- If a theory syllabus line is genuinely blurry, cut off, or ambiguous, mark unclear: true with a brief unclearReason and also list it in unclearItems.",
           "- Output strictly JSON matching the provided schema.",
         ].join("\n"),
         responseMimeType: "application/json",

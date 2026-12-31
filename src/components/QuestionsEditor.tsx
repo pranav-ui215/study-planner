@@ -137,7 +137,7 @@ export function QuestionsEditor({
               </div>
 
               {q.unclearReasons.length > 0 ? (
-                <div style={{ fontSize: "0.8rem", color: "#92400e", marginBottom: 6 }}>
+                <div className="q-reasons">
                   {q.unclearReasons.map((r, i) => (
                     <div key={i}>• {r}</div>
                   ))}

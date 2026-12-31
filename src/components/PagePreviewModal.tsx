@@ -16,7 +16,7 @@ export function PagePreviewModal({ title, subtitle, dataUrl, onClose }: PagePrev
         <div className="modal-header">
           <div>
             <strong>{title}</strong>
-            {subtitle ? <div style={{ fontSize: "0.78rem", color: "#64748b" }}>{subtitle}</div> : null}
+            {subtitle ? <div className="muted-note">{subtitle}</div> : null}
           </div>
           <button type="button" className="btn btn-ghost btn-sm" onClick={onClose} aria-label="Close preview">
             <X size={18} />
