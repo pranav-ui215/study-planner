@@ -5,12 +5,14 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Clock,
   Copy,
   Eye,
   FileText,
   Info,
   Pencil,
   Printer,
+  RotateCcw,
   Sparkles,
   X,
 } from "lucide-react";
@@ -27,6 +29,13 @@ import {
 } from "@/lib/chip-format";
 import { formatStudyMapSummary, type RankingResult } from "@/lib/ranking";
 import type { ExamMode, PaperItem, QuestionRecord } from "@/lib/schemas";
+import {
+  QUICK_STUDY_HOURS,
+  TIME_PLANNER_RULE_LINE,
+  buildTimePlan,
+  formatHoursEst,
+} from "@/lib/time-planner";
+import { QuestionContent } from "./QuestionContent";
 
 interface IncompletePagesInfo {
   failedPaperPages: number;
@@ -55,6 +64,10 @@ interface TopicsRankingProps {
   midTermPaperCount?: number;
   termEndPaperCount?: number;
   mismatchedPapers?: MismatchedPaperNotice[];
+  studyHoursBudget: number | null;
+  topicHoursOverrides: Record<string, number>;
+  onChangeStudyHoursBudget: (hours: number | null) => void;
+  onChangeTopicHoursOverride: (topicKey: string, hours: number | null) => void;
   onToggleDoneTopic: (topicKey: string) => void;
   onChangeSortBy: (sort: "papers" | "marks") => void;
   onToggleIncludeMidTermInTermEnd: (include: boolean) => void;
@@ -81,6 +94,10 @@ export function TopicsRanking({
   midTermPaperCount,
   termEndPaperCount,
   mismatchedPapers = [],
+  studyHoursBudget,
+  topicHoursOverrides,
+  onChangeStudyHoursBudget,
+  onChangeTopicHoursOverride,
   onToggleDoneTopic,
   onChangeSortBy,
   onToggleIncludeMidTermInTermEnd,
@@ -149,6 +166,20 @@ export function TopicsRanking({
         return true;
       }),
     [result.topics, selectedUnits, effectiveMinTwo],
+  );
+
+  // "Time left" plan respects done checkboxes, Mid-term ticks, unit filters, and OR marks math.
+  const timePlan = useMemo(
+    () =>
+      studyHoursBudget && studyHoursBudget > 0
+        ? buildTimePlan({
+            topics: filteredTopics,
+            doneTopicKeys,
+            budgetHours: studyHoursBudget,
+            topicHoursOverrides,
+          })
+        : null,
+    [filteredTopics, doneTopicKeys, studyHoursBudget, topicHoursOverrides],
   );
 
   const paperKeyAll = useMemo(() => buildPaperKey(papers), [papers]);
@@ -288,6 +319,7 @@ export function TopicsRanking({
       sortBy,
       midTermPaperCount,
       termEndPaperCount,
+      timePlan,
     });
 
     try {
@@ -660,6 +692,227 @@ export function TopicsRanking({
         </div>
       ) : null}
 
+      {/* Time left planner (pure deterministic, no AI calls) */}
+      {totalTopicsCount > 0 ? (
+        <section className="time-planner-card" aria-label="Time left planner">
+          <div className="time-planner-header">
+            <div className="time-planner-title">
+              <Clock size={16} aria-hidden="true" />
+              <span>Time left</span>
+              <span className="badge badge-neutral">Estimates only</span>
+            </div>
+
+            <div className="time-planner-controls">
+              {QUICK_STUDY_HOURS.map((hrs) => (
+                <button
+                  key={hrs}
+                  type="button"
+                  className={`btn btn-sm ${studyHoursBudget === hrs ? "btn-primary" : ""}`}
+                  aria-pressed={studyHoursBudget === hrs}
+                  onClick={() => onChangeStudyHoursBudget(hrs)}
+                >
+                  {hrs}h
+                </button>
+              ))}
+              <input
+                type="number"
+                className="input time-hours-input"
+                min={0.5}
+                max={200}
+                step={0.5}
+                placeholder="Hours"
+                aria-label="Hours you can actually study"
+                value={studyHoursBudget ?? ""}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  if (val === "") {
+                    onChangeStudyHoursBudget(null);
+                    return;
+                  }
+                  const parsed = Number(val);
+                  if (Number.isFinite(parsed) && parsed > 0) {
+                    onChangeStudyHoursBudget(Math.min(200, parsed));
+                  }
+                }}
+              />
+              {studyHoursBudget !== null ? (
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => onChangeStudyHoursBudget(null)}
+                >
+                  Clear
+                </button>
+              ) : null}
+            </div>
+          </div>
+
+          <p className="time-planner-rule">{TIME_PLANNER_RULE_LINE}</p>
+
+          {timePlan ? (
+            timePlan.studyNow.length === 0 && timePlan.ifTimeRemains.length === 0 ? (
+              <p className="time-plan-summary" style={{ marginBottom: 0 }}>
+                All visible topics are already marked done.
+              </p>
+            ) : (
+              <>
+                <div className="time-plan-summary" role="status" aria-live="polite">
+                  Study now: {timePlan.studyNow.length}{" "}
+                  {timePlan.studyNow.length === 1 ? "topic" : "topics"} · ~
+                  {formatHoursEst(timePlan.plannedHours)} of {formatHoursEst(timePlan.budgetHours)} ·{" "}
+                  {timePlan.studyNowMarks} past-paper marks
+                  {timePlan.remainingHours > 0
+                    ? ` (~${formatHoursEst(timePlan.remainingHours)} buffer)`
+                    : ""}
+                </div>
+
+                {timePlan.studyNow.length > 0 ? (
+                  <div className="time-plan-group">
+                    <h4 className="time-plan-group-title">Study now</h4>
+                    <ul className="time-plan-list">
+                      {timePlan.studyNow.map((item, idx) => {
+                        const unitTone =
+                          item.topic.unit !== null && item.topic.unit > 0
+                            ? `unit-tone-${((item.topic.unit - 1) % 5) + 1}`
+                            : "unit-tone-0";
+                        const paperWord = item.topic.totalPapersInScope === 1 ? "paper" : "papers";
+                        return (
+                          <li className={`time-plan-row ${unitTone}`} key={`now-${item.topic.key}`}>
+                            <div className="time-plan-info">
+                              <div className="time-plan-name">
+                                {idx + 1}. {item.topic.topic}
+                              </div>
+                              <div className="time-plan-meta">
+                                <span className="unit-pill">
+                                  {item.topic.unit !== null ? `Unit ${item.topic.unit}` : "Unassigned"}
+                                </span>
+                                <span>
+                                  asked in {item.topic.paperCount} of {item.topic.totalPapersInScope}{" "}
+                                  {paperWord}
+                                </span>
+                                <span>· {item.topic.effectiveMarks}m</span>
+                                <span>· {item.marksPerHour} m/h est.</span>
+                              </div>
+                            </div>
+                            <div className="time-plan-est">
+                              <span>est.</span>
+                              <input
+                                type="number"
+                                className="input time-plan-est-input"
+                                min={0.5}
+                                max={40}
+                                step={0.5}
+                                aria-label={`Estimated study hours for ${item.topic.topic}`}
+                                value={item.estimatedHours}
+                                onChange={(e) => {
+                                  const parsed = Number(e.target.value);
+                                  if (Number.isFinite(parsed) && parsed > 0) {
+                                    onChangeTopicHoursOverride(item.topic.key, parsed);
+                                  }
+                                }}
+                              />
+                              <span>h</span>
+                              {item.isCustomEstimate ? (
+                                <button
+                                  type="button"
+                                  className="btn btn-ghost btn-sm"
+                                  style={{ padding: "2px 4px" }}
+                                  title={`Reset to default (${formatHoursEst(item.defaultHours)})`}
+                                  aria-label={`Reset estimate for ${item.topic.topic}`}
+                                  onClick={() => onChangeTopicHoursOverride(item.topic.key, null)}
+                                >
+                                  <RotateCcw size={12} aria-hidden="true" />
+                                </button>
+                              ) : null}
+                            </div>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </div>
+                ) : (
+                  <p className="muted-note" style={{ margin: "6px 0 0" }}>
+                    No unfinished topics fit within {formatHoursEst(timePlan.budgetHours)}. Raise the time budget or lower a topic&apos;s estimate below.
+                  </p>
+                )}
+
+                {timePlan.ifTimeRemains.length > 0 ? (
+                  <div className="time-plan-group">
+                    <h4 className="time-plan-group-title muted">
+                      If time remains ({timePlan.ifTimeRemains.length} · ~
+                      {formatHoursEst(timePlan.ifTimeRemainsHours)} est.)
+                    </h4>
+                    <ul className="time-plan-list">
+                      {timePlan.ifTimeRemains.map((item, idx) => {
+                        const unitTone =
+                          item.topic.unit !== null && item.topic.unit > 0
+                            ? `unit-tone-${((item.topic.unit - 1) % 5) + 1}`
+                            : "unit-tone-0";
+                        const paperWord = item.topic.totalPapersInScope === 1 ? "paper" : "papers";
+                        return (
+                          <li
+                            className={`time-plan-row later ${unitTone}`}
+                            key={`later-${item.topic.key}`}
+                          >
+                            <div className="time-plan-info">
+                              <div className="time-plan-name">
+                                {idx + 1}. {item.topic.topic}
+                              </div>
+                              <div className="time-plan-meta">
+                                <span className="unit-pill">
+                                  {item.topic.unit !== null ? `Unit ${item.topic.unit}` : "Unassigned"}
+                                </span>
+                                <span>
+                                  asked in {item.topic.paperCount} of {item.topic.totalPapersInScope}{" "}
+                                  {paperWord}
+                                </span>
+                                <span>· {item.topic.effectiveMarks}m</span>
+                                <span>· {item.marksPerHour} m/h est.</span>
+                              </div>
+                            </div>
+                            <div className="time-plan-est">
+                              <span>est.</span>
+                              <input
+                                type="number"
+                                className="input time-plan-est-input"
+                                min={0.5}
+                                max={40}
+                                step={0.5}
+                                aria-label={`Estimated study hours for ${item.topic.topic}`}
+                                value={item.estimatedHours}
+                                onChange={(e) => {
+                                  const parsed = Number(e.target.value);
+                                  if (Number.isFinite(parsed) && parsed > 0) {
+                                    onChangeTopicHoursOverride(item.topic.key, parsed);
+                                  }
+                                }}
+                              />
+                              <span>h</span>
+                              {item.isCustomEstimate ? (
+                                <button
+                                  type="button"
+                                  className="btn btn-ghost btn-sm"
+                                  style={{ padding: "2px 4px" }}
+                                  title={`Reset to default (${formatHoursEst(item.defaultHours)})`}
+                                  aria-label={`Reset estimate for ${item.topic.topic}`}
+                                  onClick={() => onChangeTopicHoursOverride(item.topic.key, null)}
+                                >
+                                  <RotateCcw size={12} aria-hidden="true" />
+                                </button>
+                              ) : null}
+                            </div>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </div>
+                ) : null}
+              </>
+            )
+          ) : null}
+        </section>
+      ) : null}
+
       {/* Unit filters & Asked in 2+ papers toggle */}
       {totalTopicsCount > 0 ? (
         <div className="filter-bar">
@@ -915,7 +1168,11 @@ export function TopicsRanking({
                                 </button>
                               </div>
                             </div>
-                            <p className="paper-group-q-text">{q.text}</p>
+                            <QuestionContent
+                              text={q.text}
+                              tables={q.tables}
+                              className="paper-group-q-text"
+                            />
                             {q.unclearReasons.length > 0 ? (
                               <div className="q-reasons">
                                 {q.unclearReasons.map((r, i) => (
@@ -1034,7 +1291,11 @@ export function TopicsRanking({
               </button>
             </div>
             <div className="chip-modal-body">
-              <p className="chip-modal-text">{selectedQuestion.text}</p>
+              <QuestionContent
+                text={selectedQuestion.text}
+                tables={selectedQuestion.tables}
+                className="chip-modal-text"
+              />
               <div className="chip-modal-meta">
                 <span>
                   {selectedQuestion.unit !== null
@@ -1139,6 +1400,72 @@ export function TopicsRanking({
             );
           })}
         </ul>
+
+        {timePlan && timePlan.budgetHours > 0 ? (
+          <div>
+            <h2 className="print-subheading">
+              Time left plan — {formatHoursEst(timePlan.budgetHours)} available (estimates only)
+            </h2>
+            <p className="print-meta">{TIME_PLANNER_RULE_LINE}</p>
+
+            <div className="print-group-label">
+              Study now (~{formatHoursEst(timePlan.plannedHours)} est.)
+            </div>
+            <ul className="print-list">
+              {timePlan.studyNow.map((item, idx) => {
+                const unitLabel =
+                  item.topic.unit !== null ? `Unit ${item.topic.unit}` : "Unit unassigned";
+                const paperWord = item.topic.totalPapersInScope === 1 ? "paper" : "papers";
+                return (
+                  <li className="print-item" key={`print-now-${item.topic.key}`}>
+                    <span className="print-box">☐</span>
+                    <div className="print-item-body">
+                      <div className="print-item-title">
+                        {idx + 1}. {item.topic.topic}
+                      </div>
+                      <div className="print-item-sub">
+                        {unitLabel} · asked in {item.topic.paperCount} of{" "}
+                        {item.topic.totalPapersInScope} {paperWord} · {item.topic.effectiveMarks}
+                        {item.topic.hasMissingMarks ? "+" : ""} marks · ~
+                        {formatHoursEst(item.estimatedHours)} est. ({item.marksPerHour} m/h)
+                      </div>
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+
+            {timePlan.ifTimeRemains.length > 0 ? (
+              <>
+                <div className="print-group-label">If time remains</div>
+                <ul className="print-list">
+                  {timePlan.ifTimeRemains.map((item, idx) => {
+                    const unitLabel =
+                      item.topic.unit !== null ? `Unit ${item.topic.unit}` : "Unit unassigned";
+                    const paperWord = item.topic.totalPapersInScope === 1 ? "paper" : "papers";
+                    return (
+                      <li className="print-item" key={`print-later-${item.topic.key}`}>
+                        <span className="print-box">☐</span>
+                        <div className="print-item-body">
+                          <div className="print-item-title">
+                            {idx + 1}. {item.topic.topic}
+                          </div>
+                          <div className="print-item-sub">
+                            {unitLabel} · asked in {item.topic.paperCount} of{" "}
+                            {item.topic.totalPapersInScope} {paperWord} ·{" "}
+                            {item.topic.effectiveMarks}
+                            {item.topic.hasMissingMarks ? "+" : ""} marks · ~
+                            {formatHoursEst(item.estimatedHours)} est. ({item.marksPerHour} m/h)
+                          </div>
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </>
+            ) : null}
+          </div>
+        ) : null}
 
         <p className="print-disclaimer">{CHECKLIST_DISCLAIMER}</p>
       </section>

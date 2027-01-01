@@ -1,4 +1,4 @@
-import type { Syllabus } from "./schemas";
+import type { QuestionTable, Syllabus } from "./schemas";
 
 export const MAX_TOPIC_LENGTH = 80;
 export const MAX_UNIT_TITLE_LENGTH = 120;
@@ -13,6 +13,11 @@ export const MAX_EXAM_HEADER_LENGTH = 120;
 export const MAX_TOPICS_PER_UNIT = 60;
 export const MAX_UNITS_PER_PAGE = 30;
 export const MAX_QUESTIONS_PER_PAGE = 40;
+export const MAX_TABLES_PER_QUESTION = 3;
+export const MAX_TABLE_COLS = 10;
+export const MAX_TABLE_ROWS = 25;
+export const MAX_TABLE_CELL_LENGTH = 200;
+export const MAX_TABLE_CONTEXT_LENGTH = 1200;
 
 export class ModelOutputParseError extends Error {
   constructor(message: string) {
@@ -244,6 +249,107 @@ export function normalizeSyllabusOutput(raw: unknown): Syllabus {
   return { subjectTitle, courseCode, units, unclearItems };
 }
 
+export function normalizeQuestionTables(rawTables: unknown): {
+  tables: QuestionTable[];
+  reasons: string[];
+} {
+  if (!Array.isArray(rawTables) || rawTables.length === 0) {
+    return { tables: [], reasons: [] };
+  }
+
+  const tables: QuestionTable[] = [];
+  const reasons: string[] = [];
+  const addReason = (msg: string) => {
+    if (!reasons.includes(msg)) reasons.push(msg);
+  };
+
+  if (rawTables.length > MAX_TABLES_PER_QUESTION) {
+    addReason(`Only the first ${MAX_TABLES_PER_QUESTION} tables were kept — please check the page.`);
+  }
+
+  for (const rawEntry of rawTables.slice(0, MAX_TABLES_PER_QUESTION)) {
+    if (!rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) {
+      addReason("One unreadable table entry was skipped — please check the page.");
+      continue;
+    }
+
+    const entry = rawEntry as Record<string, unknown>;
+    const rawHeaders = Array.isArray(entry.headers) ? entry.headers : [];
+    const rawRows = Array.isArray(entry.rows) ? entry.rows : [];
+
+    // Determine column count (capped strictly to MAX_TABLE_COLS)
+    let maxRowLen = 0;
+    for (const r of rawRows) {
+      if (Array.isArray(r) && r.length > maxRowLen) maxRowLen = r.length;
+    }
+    const desiredCols = Math.max(rawHeaders.length, maxRowLen);
+    if (desiredCols === 0) continue;
+
+    if (desiredCols > MAX_TABLE_COLS) {
+      addReason(`Table had more than ${MAX_TABLE_COLS} columns and was trimmed — please review.`);
+    }
+    const colCount = Math.min(desiredCols, MAX_TABLE_COLS);
+
+    let hasBlankOrMissingCell = false;
+    let hasShortenedCell = false;
+
+    const headers: string[] = [];
+    for (let c = 0; c < colCount; c += 1) {
+      const val = rawHeaders[c];
+      const textVal = typeof val === "string" ? val : val === null || val === undefined ? "" : String(val);
+      const shortened = shortenText(textVal, MAX_TABLE_CELL_LENGTH);
+      if (shortened.shortened) hasShortenedCell = true;
+      if (!shortened.text) hasBlankOrMissingCell = true;
+      headers.push(shortened.text);
+    }
+
+    if (rawRows.length > MAX_TABLE_ROWS) {
+      addReason(`Table had more than ${MAX_TABLE_ROWS} rows and was trimmed — please review.`);
+    }
+
+    const rows: string[][] = [];
+    for (const r of rawRows.slice(0, MAX_TABLE_ROWS)) {
+      if (!Array.isArray(r)) {
+        hasBlankOrMissingCell = true;
+        continue;
+      }
+      if (r.length !== colCount && r.length < colCount) {
+        hasBlankOrMissingCell = true;
+      }
+      const rowCells: string[] = [];
+      for (let c = 0; c < colCount; c += 1) {
+        const val = r[c];
+        const textVal = typeof val === "string" ? val : val === null || val === undefined ? "" : String(val);
+        const shortened = shortenText(textVal, MAX_TABLE_CELL_LENGTH);
+        if (shortened.shortened) hasShortenedCell = true;
+        if (!shortened.text) hasBlankOrMissingCell = true;
+        rowCells.push(shortened.text);
+      }
+      rows.push(rowCells);
+    }
+
+    if (hasBlankOrMissingCell) {
+      addReason("Table has blank or unreadable cell(s) — verify on the page before trusting.");
+    }
+    if (hasShortenedCell) {
+      addReason("One or more long table cells were shortened — please check the page.");
+    }
+
+    const beforeText =
+      typeof entry.beforeText === "string" && entry.beforeText.trim()
+        ? shortenText(entry.beforeText, MAX_TABLE_CONTEXT_LENGTH).text
+        : null;
+    const afterText =
+      typeof entry.afterText === "string" && entry.afterText.trim()
+        ? shortenText(entry.afterText, MAX_TABLE_CONTEXT_LENGTH).text
+        : null;
+
+    tables.push({ beforeText, headers, rows, afterText });
+  }
+
+  return { tables, reasons };
+}
+
 export interface NormalizedPaperQuestion {
   questionNumber: string | null;
   text: string;
@@ -254,6 +360,7 @@ export interface NormalizedPaperQuestion {
   topic: string | null;
   status: "clear" | "unclear";
   unclearReasons: string[];
+  tables?: QuestionTable[];
 }
 
 export function normalizePaperPageOutput(raw: unknown): {
@@ -377,6 +484,9 @@ export function normalizePaperPageOutput(raw: unknown): {
       }
     }
 
+    const { tables, reasons: tableReasons } = normalizeQuestionTables(q.tables);
+    for (const tr of tableReasons) addReason(tr);
+
     const hasNullCritical = marks === null || unit === null || !topic;
     const status: "clear" | "unclear" =
       q.status === "unclear" || hasNullCritical || reasons.length > 0 ? "unclear" : "clear";
@@ -391,6 +501,7 @@ export function normalizePaperPageOutput(raw: unknown): {
       topic,
       status,
       unclearReasons: reasons,
+      ...(tables.length > 0 ? { tables } : {}),
     });
   }
 

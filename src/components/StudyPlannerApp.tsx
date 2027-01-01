@@ -160,6 +160,8 @@ export function StudyPlannerApp() {
   const [syllabusPages, setSyllabusPages] = useState<SyllabusPageItem[]>([]);
   const [coveredTopicKeys, setCoveredTopicKeys] = useState<Set<string>>(new Set());
   const [doneTopicKeys, setDoneTopicKeys] = useState<Set<string>>(new Set());
+  const [studyHoursBudget, setStudyHoursBudget] = useState<number | null>(null);
+  const [topicHoursOverrides, setTopicHoursOverrides] = useState<Record<string, number>>({});
   const [hasHydratedSession, setHasHydratedSession] = useState(false);
   const [restoredFromBrowser, setRestoredFromBrowser] = useState(false);
   const [storageUnavailable, setStorageUnavailable] = useState(false);
@@ -280,6 +282,8 @@ export function StudyPlannerApp() {
         setQuestions(session.questions);
         setCoveredTopicKeys(new Set(session.coveredTopicKeys));
         setDoneTopicKeys(new Set(session.doneTopicKeys));
+        setStudyHoursBudget(session.studyHoursBudget ?? null);
+        setTopicHoursOverrides(session.topicHoursOverrides ?? {});
         setRestoredFromBrowser(true);
       }
     }
@@ -305,12 +309,14 @@ export function StudyPlannerApp() {
       questions,
       coveredTopicKeys,
       doneTopicKeys,
+      studyHoursBudget,
+      topicHoursOverrides,
     });
     const res = saveStudySession(payload);
     if (res.unavailable) {
       setStorageUnavailable(true);
     }
-  }, [hasHydratedSession, isSampleMode, examMode, syllabus, papers, questions, coveredTopicKeys, doneTopicKeys]);
+  }, [hasHydratedSession, isSampleMode, examMode, syllabus, papers, questions, coveredTopicKeys, doneTopicKeys, studyHoursBudget, topicHoursOverrides]);
 
   useEffect(() => {
     if (!pendingUpload) return;
@@ -405,6 +411,8 @@ export function StudyPlannerApp() {
     setIsSampleMode(true);
     setRestoredFromBrowser(false);
     setDoneTopicKeys(new Set());
+    setStudyHoursBudget(null);
+    setTopicHoursOverrides({});
     syllabusSkippedRef.current.clear();
     paperSkippedRef.current.clear();
     updateSyllabus(sample.syllabus);
@@ -446,6 +454,8 @@ export function StudyPlannerApp() {
     updateSyllabusPages(() => []);
     setCoveredTopicKeys(new Set());
     setDoneTopicKeys(new Set());
+    setStudyHoursBudget(null);
+    setTopicHoursOverrides({});
     updatePapers(() => []);
     setQuestions([]);
     setUsage({ inputTokens: 0, outputTokens: 0, totalTokens: 0 });
@@ -1680,6 +1690,12 @@ export function StudyPlannerApp() {
       next.add(newKey);
       return next;
     });
+    setTopicHoursOverrides((prev) => {
+      if (!(oldKey in prev)) return prev;
+      const next = { ...prev, [newKey]: prev[oldKey] };
+      delete next[oldKey];
+      return next;
+    });
     setQuestions((prev) =>
       prev.map((q) => (q.unit === unitNumber && q.topic === oldName ? { ...q, topic: newName } : q)),
     );
@@ -1720,6 +1736,14 @@ export function StudyPlannerApp() {
       next.delete(srcKey);
       next.delete(tgtKey);
       if (wasDone) next.add(newKey);
+      return next;
+    });
+    setTopicHoursOverrides((prev) => {
+      if (!(srcKey in prev) && !(tgtKey in prev)) return prev;
+      const mergedVal = prev[tgtKey] ?? prev[srcKey];
+      const next = { ...prev, [newKey]: mergedVal };
+      delete next[srcKey];
+      delete next[tgtKey];
       return next;
     });
     setQuestions((prev) =>
@@ -2723,6 +2747,20 @@ export function StudyPlannerApp() {
             midTermPaperCount={midTermPaperCount}
             termEndPaperCount={termEndPaperCount}
             mismatchedPapers={mismatchedPapers}
+            studyHoursBudget={studyHoursBudget}
+            topicHoursOverrides={topicHoursOverrides}
+            onChangeStudyHoursBudget={setStudyHoursBudget}
+            onChangeTopicHoursOverride={(key, hours) =>
+              setTopicHoursOverrides((prev) => {
+                if (hours === null) {
+                  if (!(key in prev)) return prev;
+                  const next = { ...prev };
+                  delete next[key];
+                  return next;
+                }
+                return { ...prev, [key]: hours };
+              })
+            }
             onToggleDoneTopic={handleToggleDoneTopic}
             onChangeSortBy={setSortBy}
             onToggleIncludeMidTermInTermEnd={setIncludeMidTermInTermEnd}

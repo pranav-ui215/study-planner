@@ -69,6 +69,14 @@ export const ModelSyllabusOutputSchema = z.object({
   unclearItems: z.array(z.string().max(300)).max(50).optional(),
 });
 
+export const QuestionTableSchema = z.object({
+  beforeText: z.string().max(1500).nullable().optional().default(null),
+  headers: z.array(z.string().max(160)).min(1).max(10),
+  rows: z.array(z.array(z.string().max(240))).max(25),
+  afterText: z.string().max(1500).nullable().optional().default(null),
+});
+export type QuestionTable = z.infer<typeof QuestionTableSchema>;
+
 export const ModelQuestionOutputSchema = z.object({
   questionNumber: z.string().max(40).nullable().optional(),
   text: z.string().min(1).max(2000),
@@ -79,6 +87,7 @@ export const ModelQuestionOutputSchema = z.object({
   topic: z.string().max(200).nullable().optional(),
   status: z.enum(["clear", "unclear"]),
   unclearReasons: z.array(z.string().max(300)).max(10).optional(),
+  tables: z.array(QuestionTableSchema).max(3).optional(),
 });
 
 export const ModelPaperPageOutputSchema = z.object({
@@ -121,6 +130,7 @@ export interface QuestionRecord {
   status: "clear" | "unclear";
   unclearReasons: string[];
   extractedWithoutSyllabus?: boolean;
+  tables?: QuestionTable[];
 }
 
 export interface PaperPageItem {

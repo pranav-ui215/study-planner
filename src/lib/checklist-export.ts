@@ -1,6 +1,11 @@
 import type { RankedTopic, RankingResult } from "./ranking";
 import { formatStudyMapSummary } from "./ranking";
 import type { ExamMode } from "./schemas";
+import {
+  TIME_PLANNER_RULE_LINE,
+  type TimePlanResult,
+  formatHoursEst,
+} from "./time-planner";
 
 export interface ChecklistExportParams {
   examMode: ExamMode;
@@ -12,6 +17,7 @@ export interface ChecklistExportParams {
   sortBy: "papers" | "marks";
   midTermPaperCount?: number;
   termEndPaperCount?: number;
+  timePlan?: TimePlanResult | null;
 }
 
 export const CHECKLIST_DISCLAIMER =
@@ -81,6 +87,38 @@ export function buildChecklistText(params: ChecklistExportParams): string {
         `- [${checked}] ${idx + 1}. ${topic.topic} (${unitLabel}) — asked in ${topic.paperCount} of ${topic.totalPapersInScope} ${paperWord} · ${marksStr}`,
       );
     });
+  }
+
+  if (params.timePlan && params.timePlan.budgetHours > 0) {
+    const tp = params.timePlan;
+    lines.push(
+      "",
+      `Time left plan — ${formatHoursEst(tp.budgetHours)} available (estimates only)`,
+      TIME_PLANNER_RULE_LINE,
+      "",
+      `Study now (~${formatHoursEst(tp.plannedHours)} est.):`,
+    );
+    if (tp.studyNow.length === 0) {
+      lines.push("- (No unfinished topics fit inside this time budget.)");
+    } else {
+      tp.studyNow.forEach((item, idx) => {
+        const unitLabel = item.topic.unit !== null ? `Unit ${item.topic.unit}` : "Unit unassigned";
+        const paperWord = item.topic.totalPapersInScope === 1 ? "paper" : "papers";
+        lines.push(
+          `- [ ] ${idx + 1}. ${item.topic.topic} (${unitLabel}) — asked in ${item.topic.paperCount} of ${item.topic.totalPapersInScope} ${paperWord} · ${item.topic.effectiveMarks}${item.topic.hasMissingMarks ? "+" : ""} marks · ~${formatHoursEst(item.estimatedHours)} est. (${item.marksPerHour} m/h)`,
+        );
+      });
+    }
+    if (tp.ifTimeRemains.length > 0) {
+      lines.push("", "If time remains:");
+      tp.ifTimeRemains.forEach((item, idx) => {
+        const unitLabel = item.topic.unit !== null ? `Unit ${item.topic.unit}` : "Unit unassigned";
+        const paperWord = item.topic.totalPapersInScope === 1 ? "paper" : "papers";
+        lines.push(
+          `- [ ] ${idx + 1}. ${item.topic.topic} (${unitLabel}) — asked in ${item.topic.paperCount} of ${item.topic.totalPapersInScope} ${paperWord} · ${item.topic.effectiveMarks}${item.topic.hasMissingMarks ? "+" : ""} marks · ~${formatHoursEst(item.estimatedHours)} est. (${item.marksPerHour} m/h)`,
+        );
+      });
+    }
   }
 
   lines.push("", CHECKLIST_DISCLAIMER);

@@ -25,6 +25,8 @@ export interface SavedStudySession {
   questions: QuestionRecord[];
   coveredTopicKeys: string[];
   doneTopicKeys: string[];
+  studyHoursBudget?: number | null;
+  topicHoursOverrides?: Record<string, number>;
 }
 
 export interface StorageLike {
@@ -53,6 +55,8 @@ export function buildSavedSessionPayload(params: {
   questions: QuestionRecord[];
   coveredTopicKeys: Set<string>;
   doneTopicKeys: Set<string>;
+  studyHoursBudget?: number | null;
+  topicHoursOverrides?: Record<string, number>;
 }): SavedStudySession {
   return {
     version: 1,
@@ -77,6 +81,8 @@ export function buildSavedSessionPayload(params: {
     questions: params.questions,
     coveredTopicKeys: Array.from(params.coveredTopicKeys),
     doneTopicKeys: Array.from(params.doneTopicKeys),
+    ...(params.studyHoursBudget !== undefined ? { studyHoursBudget: params.studyHoursBudget } : {}),
+    ...(params.topicHoursOverrides ? { topicHoursOverrides: params.topicHoursOverrides } : {}),
   };
 }
 
@@ -162,16 +168,64 @@ export function loadStudySession(
             ? parsed.syllabus
             : null,
         papers: safePapers,
-        questions: parsed.questions.filter(
-          (q): q is QuestionRecord =>
-            Boolean(q && typeof q.id === "string" && typeof q.paperId === "string" && typeof q.text === "string"),
-        ),
+        questions: parsed.questions
+          .filter(
+            (q): q is QuestionRecord =>
+              Boolean(
+                q &&
+                  typeof q.id === "string" &&
+                  typeof q.paperId === "string" &&
+                  typeof q.text === "string",
+              ),
+          )
+          .map((q) => {
+            if (!Array.isArray(q.tables) || q.tables.length === 0) return q;
+            const safeTables = q.tables
+              .filter(
+                (t) =>
+                  Boolean(
+                    t &&
+                      typeof t === "object" &&
+                      Array.isArray(t.headers) &&
+                      Array.isArray(t.rows),
+                  ),
+              )
+              .map((t) => ({
+                beforeText: typeof t.beforeText === "string" ? t.beforeText : null,
+                headers: t.headers.map((h) => (typeof h === "string" ? h : "")),
+                rows: t.rows
+                  .filter((r) => Array.isArray(r))
+                  .map((r) => r.map((c) => (typeof c === "string" ? c : ""))),
+                afterText: typeof t.afterText === "string" ? t.afterText : null,
+              }));
+            return safeTables.length > 0 ? { ...q, tables: safeTables } : { ...q, tables: undefined };
+          }),
         coveredTopicKeys: Array.isArray(parsed.coveredTopicKeys)
           ? parsed.coveredTopicKeys.filter((k): k is string => typeof k === "string")
           : [],
         doneTopicKeys: Array.isArray(parsed.doneTopicKeys)
           ? parsed.doneTopicKeys.filter((k): k is string => typeof k === "string")
           : [],
+        studyHoursBudget:
+          typeof parsed.studyHoursBudget === "number" &&
+          Number.isFinite(parsed.studyHoursBudget) &&
+          parsed.studyHoursBudget > 0
+            ? parsed.studyHoursBudget
+            : null,
+        topicHoursOverrides:
+          parsed.topicHoursOverrides &&
+          typeof parsed.topicHoursOverrides === "object" &&
+          !Array.isArray(parsed.topicHoursOverrides)
+            ? Object.fromEntries(
+                Object.entries(parsed.topicHoursOverrides).filter(
+                  (entry): entry is [string, number] =>
+                    typeof entry[0] === "string" &&
+                    typeof entry[1] === "number" &&
+                    Number.isFinite(entry[1]) &&
+                    entry[1] > 0,
+                ),
+              )
+            : {},
       },
       unavailable: false,
     };

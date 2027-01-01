@@ -3,7 +3,8 @@
 import { AlertTriangle, CheckCircle2, Eye, Pencil, Plus, Trash2 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { buildPaperKey, formatDisplayQuestionNumber } from "@/lib/chip-format";
-import type { PaperItem, QuestionRecord, Syllabus } from "@/lib/schemas";
+import type { PaperItem, QuestionRecord, QuestionTable, Syllabus } from "@/lib/schemas";
+import { QuestionContent } from "./QuestionContent";
 
 interface QuestionsEditorProps {
   questions: QuestionRecord[];
@@ -188,7 +189,11 @@ export function QuestionsEditor({
                 </div>
               </div>
 
-              <p className="q-read-text">{q.text}</p>
+              <QuestionContent
+                text={q.text}
+                tables={q.tables}
+                className="q-read-text"
+              />
 
               <div className="q-read-meta">
                 {q.unit !== null ? `Unit ${q.unit}` : "Unit unset"} · {q.topic || "Topic unset"} ·{" "}
@@ -320,6 +325,91 @@ export function QuestionsEditor({
                       )}
                     </label>
                   </div>
+
+                  {q.tables && q.tables.length > 0 ? (
+                    q.tables.map((table, tIdx) => {
+                      const updateTable = (patch: Partial<QuestionTable>) => {
+                        const nextTables = (q.tables ?? []).map((tb, idx) =>
+                          idx === tIdx ? { ...tb, ...patch } : tb,
+                        );
+                        onUpdateQuestion(q.id, { tables: nextTables });
+                      };
+                      return (
+                        <div className="q-table-edit-wrap" key={tIdx}>
+                          <div style={{ fontSize: "0.78rem", fontWeight: 700, color: "var(--text-muted)" }}>
+                            Table {tIdx + 1} (edit cells — blank cells stay flagged until filled)
+                          </div>
+                          <label className="field-label">
+                            Text before table
+                            <input
+                              className="input"
+                              value={table.beforeText ?? ""}
+                              placeholder="Optional text before table"
+                              onChange={(e) => updateTable({ beforeText: e.target.value || null })}
+                            />
+                          </label>
+                          <div className="q-table-scroll">
+                            <table className="q-data-table">
+                              <thead>
+                                <tr>
+                                  {table.headers.map((header, cIdx) => (
+                                    <th key={cIdx}>
+                                      <input
+                                        className="input q-table-edit-input"
+                                        aria-label={`Table ${tIdx + 1} header ${cIdx + 1}`}
+                                        placeholder="(blank)"
+                                        value={header}
+                                        onChange={(e) => {
+                                          const nextHeaders = [...table.headers];
+                                          nextHeaders[cIdx] = e.target.value;
+                                          updateTable({ headers: nextHeaders });
+                                        }}
+                                      />
+                                    </th>
+                                  ))}
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {table.rows.map((row, rIdx) => (
+                                  <tr key={rIdx}>
+                                    {table.headers.map((_, cIdx) => (
+                                      <td key={cIdx} className={!(row[cIdx] ?? "").trim() ? "q-cell-blank" : undefined}>
+                                        <input
+                                          className="input q-table-edit-input"
+                                          aria-label={`Table ${tIdx + 1} row ${rIdx + 1} column ${cIdx + 1}`}
+                                          placeholder="(blank)"
+                                          value={row[cIdx] ?? ""}
+                                          onChange={(e) => {
+                                            const nextRows = table.rows.map((rw, ri) =>
+                                              ri === rIdx
+                                                ? table.headers.map((__, ci) =>
+                                                    ci === cIdx ? e.target.value : rw[ci] ?? "",
+                                                  )
+                                                : rw,
+                                            );
+                                            updateTable({ rows: nextRows });
+                                          }}
+                                        />
+                                      </td>
+                                    ))}
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                          <label className="field-label">
+                            Text after table
+                            <input
+                              className="input"
+                              value={table.afterText ?? ""}
+                              placeholder="Optional text after table"
+                              onChange={(e) => updateTable({ afterText: e.target.value || null })}
+                            />
+                          </label>
+                        </div>
+                      );
+                    })
+                  ) : null}
 
                   <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 10 }}>
                     <button
