@@ -4,6 +4,7 @@ import {
   type Tool,
 } from "@aws-sdk/client-bedrock-runtime";
 import {
+  MAX_COURSE_CODE_LENGTH,
   MAX_EITHER_OR_BRANCH_LENGTH,
   MAX_EITHER_OR_LENGTH,
   MAX_EXAM_HEADER_LENGTH,
@@ -87,6 +88,7 @@ const SYLLABUS_TOOL: Tool = {
         type: "object",
         properties: {
           subjectTitle: { type: ["string", "null"], maxLength: MAX_SUBJECT_TITLE_LENGTH },
+          courseCode: { type: ["string", "null"], maxLength: MAX_COURSE_CODE_LENGTH },
           units: {
             type: "array",
             maxItems: 30,
@@ -159,6 +161,7 @@ export async function extractSyllabusFromImage(params: {
             "- Each topic name MUST be under 80 characters. NEVER dump an entire unit paragraph into one topic name.",
             "- EXCLUDE guest lecture rows, industry talks, seminar rows, lab experiments, practical lists, assignments, textbooks, reference books, course outcomes, assessment/grading rubrics, and administrative details — even if they share a page with theory units.",
             "- If this page contains ONLY lab experiments, assignments, guest lectures, textbooks, references, assessment/grading rubrics, or administrative details (no theory syllabus units/topics), return an empty units array and empty unclearItems array. Do NOT flag non-syllabus pages as unclear.",
+            "- Extract courseCode only if visibly printed on the syllabus; otherwise null.",
             "- Unit titles must be concise (under 120 characters).",
             "- If a unit continues from an earlier page without repeating its header, use the matching unitNumber from the context provided.",
             "- NEVER guess or invent missing text, unit numbers, or topics.",
@@ -264,6 +267,14 @@ const PAPER_TOOL: Tool = {
             type: ["string", "null"],
             maxLength: MAX_EXAM_HEADER_LENGTH,
           },
+          detectedCourseCode: {
+            type: ["string", "null"],
+            maxLength: MAX_COURSE_CODE_LENGTH,
+          },
+          detectedSubjectName: {
+            type: ["string", "null"],
+            maxLength: MAX_SUBJECT_TITLE_LENGTH,
+          },
           trailingOrPending: { type: "boolean" },
           startsWithOr: { type: "boolean" },
         },
@@ -321,6 +332,7 @@ export async function extractPaperPageFromImage(params: {
             "- Map unit and topic ONLY to the exact provided syllabus unit number and short topic name (under 80 characters) when clearly matched. If ambiguous or outside the syllabus, set unit and/or topic to null, status: 'unclear', and explain in unclearReasons.",
             "- Keep questionNumber and eitherOrGroup short (under 40 characters).",
             "- For detectedExamType: set 'mid-term' or 'term-end' ONLY when the printed header/title on this page clearly identifies the exam type (e.g. Mid-term, CAT-I/II, Sessional -> 'mid-term'; Term-end, FAT, TEE, End-Semester, Final Examination -> 'term-end'), and copy that short snippet into detectedExamHeader. Otherwise set both to null.",
+            "- For detectedCourseCode and detectedSubjectName: extract ONLY when clearly printed in the paper header/title; otherwise null. Never guess.",
             "- Return results using the record_paper_questions tool.",
           ].join("\n"),
         },

@@ -40,6 +40,7 @@ export interface SampleBundle {
 export function createSampleBundle(): SampleBundle {
   const syllabus: Syllabus = {
     subjectTitle: "Database Management Systems (Original Sample)",
+    courseCode: null,
     units: [
       {
         unitNumber: 1,

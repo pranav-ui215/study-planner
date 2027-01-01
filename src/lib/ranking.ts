@@ -1,4 +1,5 @@
 import { computeTopicEffectiveMarks } from "./or-grouping";
+import { evaluatePaperSubjectMismatch } from "./subject-match";
 import {
   type ExamMode,
   type PaperItem,
@@ -37,6 +38,7 @@ export interface RankingResult {
   unassignedQuestions: QuestionRecord[];
   excludedCount: number;
   hiddenTopicCount: number;
+  excludedMismatchedPaperIds: string[];
   fallbackNotice: string | null;
 }
 
@@ -52,8 +54,32 @@ export function computeTopicRankings(params: {
   const { syllabus, papers, questions, examMode, coveredTopicKeys, includeMidTermInTermEnd, sortBy } =
     params;
 
-  const midTermPapers = papers.filter((p) => p.paperType === "mid-term");
-  const termEndPapers = papers.filter((p) => p.paperType === "term-end");
+  // Exclude papers flagged as a possible wrong subject until the user explicitly chooses "Keep anyway".
+  const questionsByPaper = new Map<string, QuestionRecord[]>();
+  for (const q of questions) {
+    let list = questionsByPaper.get(q.paperId);
+    if (!list) {
+      list = [];
+      questionsByPaper.set(q.paperId, list);
+    }
+    list.push(q);
+  }
+  const excludedMismatchedSet = new Set<string>();
+  for (const p of papers) {
+    const check = evaluatePaperSubjectMismatch({
+      paper: p,
+      syllabus,
+      paperQuestions: questionsByPaper.get(p.id) ?? [],
+    });
+    if (check.excluded) {
+      excludedMismatchedSet.add(p.id);
+    }
+  }
+  const eligiblePapers = papers.filter((p) => !excludedMismatchedSet.has(p.id));
+  const excludedMismatchedPaperIds = Array.from(excludedMismatchedSet);
+
+  const midTermPapers = eligiblePapers.filter((p) => p.paperType === "mid-term");
+  const termEndPapers = eligiblePapers.filter((p) => p.paperType === "term-end");
 
   let scopedPapers: PaperItem[] = [];
   let sourceMode: RankingSourceMode = "empty";
@@ -77,8 +103,8 @@ export function computeTopicRankings(params: {
   } else {
     // Term-end mode always ignores Mid-term topic ticks.
     if (includeMidTermInTermEnd) {
-      scopedPapers = papers;
-      sourceMode = papers.length > 0 ? "all-papers" : "empty";
+      scopedPapers = eligiblePapers;
+      sourceMode = eligiblePapers.length > 0 ? "all-papers" : "empty";
     } else {
       scopedPapers = termEndPapers;
       sourceMode = termEndPapers.length > 0 ? "term-end-papers" : "empty";
@@ -94,6 +120,7 @@ export function computeTopicRankings(params: {
       unassignedQuestions: [],
       excludedCount: questions.length,
       hiddenTopicCount: 0,
+      excludedMismatchedPaperIds,
       fallbackNotice,
     };
   }
@@ -213,6 +240,7 @@ export function computeTopicRankings(params: {
     unassignedQuestions,
     excludedCount,
     hiddenTopicCount,
+    excludedMismatchedPaperIds,
     fallbackNotice,
   };
 }

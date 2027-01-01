@@ -36,6 +36,12 @@ interface IncompletePagesInfo {
   hasExtractedSyllabus: boolean;
 }
 
+interface MismatchedPaperNotice {
+  paperId: string;
+  paperLabel: string;
+  reasons: string[];
+}
+
 interface TopicsRankingProps {
   result: RankingResult;
   papers: PaperItem[];
@@ -48,6 +54,7 @@ interface TopicsRankingProps {
   doneTopicKeys: Set<string>;
   midTermPaperCount?: number;
   termEndPaperCount?: number;
+  mismatchedPapers?: MismatchedPaperNotice[];
   onToggleDoneTopic: (topicKey: string) => void;
   onChangeSortBy: (sort: "papers" | "marks") => void;
   onToggleIncludeMidTermInTermEnd: (include: boolean) => void;
@@ -57,6 +64,8 @@ interface TopicsRankingProps {
   onGoToSyllabus: () => void;
   onOpenSyllabusTab: () => void;
   onAssignUnassignedTopics: (questions: QuestionRecord[]) => void;
+  onRemoveMismatchedPaper?: (paperId: string) => void;
+  onKeepMismatchedPaper?: (paperId: string) => void;
 }
 
 export function TopicsRanking({
@@ -71,6 +80,7 @@ export function TopicsRanking({
   doneTopicKeys,
   midTermPaperCount,
   termEndPaperCount,
+  mismatchedPapers = [],
   onToggleDoneTopic,
   onChangeSortBy,
   onToggleIncludeMidTermInTermEnd,
@@ -80,6 +90,8 @@ export function TopicsRanking({
   onGoToSyllabus,
   onOpenSyllabusTab,
   onAssignUnassignedTopics,
+  onRemoveMismatchedPaper,
+  onKeepMismatchedPaper,
 }: TopicsRankingProps) {
   const [editingPaperId, setEditingPaperId] = useState<string | null>(null);
   const [editingPaperName, setEditingPaperName] = useState("");
@@ -345,6 +357,61 @@ export function TopicsRanking({
   return (
     <div>
       <div className="no-print">
+      {mismatchedPapers.length > 0 ? (
+        <div className="banner banner-warn" role="alert">
+          <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: 2 }} aria-hidden="true" />
+          <div style={{ flex: 1 }}>
+            <strong>
+              {mismatchedPapers.length}{" "}
+              {mismatchedPapers.length === 1 ? "paper excluded" : "papers excluded"} (possible wrong subject):
+            </strong>{" "}
+            Excluded from rankings, paper counts, progress, and export until you choose Keep anyway.
+            <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 8 }}>
+              {mismatchedPapers.map((mp) => (
+                <div
+                  key={mp.paperId}
+                  style={{
+                    display: "flex",
+                    flexWrap: "wrap",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                    padding: "6px 10px",
+                    borderRadius: 6,
+                    background: "var(--surface)",
+                    border: "1px solid var(--warn-border)",
+                  }}
+                >
+                  <div style={{ minWidth: 0, flex: 1, fontSize: "0.82rem" }}>
+                    <strong>{mp.paperLabel}</strong>: {mp.reasons.join(" ")}
+                  </div>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                    {onRemoveMismatchedPaper ? (
+                      <button
+                        type="button"
+                        className="btn btn-danger btn-sm"
+                        onClick={() => onRemoveMismatchedPaper(mp.paperId)}
+                      >
+                        Remove paper
+                      </button>
+                    ) : null}
+                    {onKeepMismatchedPaper ? (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => onKeepMismatchedPaper(mp.paperId)}
+                      >
+                        Keep anyway
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      ) : null}
+
       {hasIncomplete ? (
         <div className="banner banner-warn">
           <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: 2 }} />

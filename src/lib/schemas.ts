@@ -40,6 +40,7 @@ export type SyllabusUnit = z.infer<typeof SyllabusUnitSchema>;
 
 export const SyllabusSchema = z.object({
   subjectTitle: z.string().max(200).nullable().default(null),
+  courseCode: z.string().max(40).nullable().optional().default(null),
   units: z.array(SyllabusUnitSchema).max(30),
   unclearItems: z.array(z.string().max(300)).max(50).default([]),
 });
@@ -47,6 +48,7 @@ export type Syllabus = z.infer<typeof SyllabusSchema>;
 
 export const ModelSyllabusOutputSchema = z.object({
   subjectTitle: z.string().max(200).nullable().optional(),
+  courseCode: z.string().max(40).nullable().optional(),
   units: z
     .array(
       z.object({
@@ -84,6 +86,8 @@ export const ModelPaperPageOutputSchema = z.object({
   pageWarnings: z.array(z.string().max(300)).max(20).optional(),
   detectedExamType: z.enum(["mid-term", "term-end"]).nullable().optional(),
   detectedExamHeader: z.string().max(120).nullable().optional(),
+  detectedCourseCode: z.string().max(40).nullable().optional(),
+  detectedSubjectName: z.string().max(150).nullable().optional(),
   trailingOrPending: z.boolean().optional(),
   startsWithOr: z.boolean().optional(),
 });
@@ -137,6 +141,9 @@ export interface PaperItem {
   detectedPaperType?: PaperType | null;
   detectedHeaderText?: string | null;
   headerMismatchDismissed?: boolean;
+  detectedCourseCode?: string | null;
+  detectedSubjectName?: string | null;
+  subjectMismatchChoice?: "keep" | null;
 }
 
 export function topicKey(unit: number | null, topic: string | null): string {

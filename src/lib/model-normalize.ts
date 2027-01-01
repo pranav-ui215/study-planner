@@ -3,6 +3,7 @@ import type { Syllabus } from "./schemas";
 export const MAX_TOPIC_LENGTH = 80;
 export const MAX_UNIT_TITLE_LENGTH = 120;
 export const MAX_SUBJECT_TITLE_LENGTH = 150;
+export const MAX_COURSE_CODE_LENGTH = 32;
 export const MAX_QUESTION_NUMBER_LENGTH = 40;
 export const MAX_EITHER_OR_LENGTH = 40;
 export const MAX_EITHER_OR_BRANCH_LENGTH = 20;
@@ -150,6 +151,11 @@ export function normalizeSyllabusOutput(raw: unknown): Syllabus {
     if (s.shortened) addUnclearItem("Subject title was long and shortened — please review.");
   }
 
+  let courseCode: string | null = null;
+  if (typeof obj.courseCode === "string" && obj.courseCode.trim()) {
+    courseCode = shortenText(obj.courseCode.toUpperCase(), MAX_COURSE_CODE_LENGTH).text;
+  }
+
   const units: Syllabus["units"] = [];
 
   for (const entry of rawUnits.slice(0, MAX_UNITS_PER_PAGE)) {
@@ -235,7 +241,7 @@ export function normalizeSyllabusOutput(raw: unknown): Syllabus {
     });
   }
 
-  return { subjectTitle, units, unclearItems };
+  return { subjectTitle, courseCode, units, unclearItems };
 }
 
 export interface NormalizedPaperQuestion {
@@ -255,6 +261,8 @@ export function normalizePaperPageOutput(raw: unknown): {
   pageWarnings: string[];
   detectedExamType: "mid-term" | "term-end" | null;
   detectedExamHeader: string | null;
+  detectedCourseCode: string | null;
+  detectedSubjectName: string | null;
   trailingOrPending: boolean;
   startsWithOr: boolean;
 } {
@@ -399,6 +407,16 @@ export function normalizePaperPageOutput(raw: unknown): {
     detectedExamHeader = shortenText(obj.detectedExamHeader, MAX_EXAM_HEADER_LENGTH).text;
   }
 
+  let detectedCourseCode: string | null = null;
+  if (typeof obj.detectedCourseCode === "string" && obj.detectedCourseCode.trim()) {
+    detectedCourseCode = shortenText(obj.detectedCourseCode.toUpperCase(), MAX_COURSE_CODE_LENGTH).text;
+  }
+
+  let detectedSubjectName: string | null = null;
+  if (typeof obj.detectedSubjectName === "string" && obj.detectedSubjectName.trim()) {
+    detectedSubjectName = shortenText(obj.detectedSubjectName, MAX_SUBJECT_TITLE_LENGTH).text;
+  }
+
   const trailingOrPending = Boolean(obj.trailingOrPending);
   const startsWithOr = Boolean(obj.startsWithOr);
 
@@ -407,6 +425,8 @@ export function normalizePaperPageOutput(raw: unknown): {
     pageWarnings,
     detectedExamType,
     detectedExamHeader,
+    detectedCourseCode,
+    detectedSubjectName,
     trailingOrPending,
     startsWithOr,
   };

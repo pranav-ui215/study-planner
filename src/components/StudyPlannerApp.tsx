@@ -49,6 +49,7 @@ import {
   formatStudyMapSummary,
   resolveAutoExamMode,
 } from "@/lib/ranking";
+import { evaluatePaperSubjectMismatch } from "@/lib/subject-match";
 import {
   type SkippedFile,
   detectPaperTypeFromFilename,
@@ -136,6 +137,7 @@ function mergeSyllabus(existing: Syllabus | null, incoming: Syllabus): Syllabus 
   const unclearSet = new Set([...(existing?.unclearItems ?? []), ...(incoming.unclearItems ?? [])]);
   return {
     subjectTitle: existing?.subjectTitle ?? incoming.subjectTitle ?? null,
+    courseCode: existing?.courseCode ?? incoming.courseCode ?? null,
     units: Array.from(unitMap.values()).sort((a, b) => a.unitNumber - b.unitNumber),
     unclearItems: Array.from(unclearSet),
   };
@@ -320,10 +322,53 @@ export function StudyPlannerApp() {
   }, [pendingUpload]);
 
   const totalPaperPages = papers.reduce((sum, p) => sum + p.pages.length, 0);
-  const midTermPaperCount = papers.filter((p) => p.paperType === "mid-term").length;
-  const termEndPaperCount = papers.filter((p) => p.paperType === "term-end").length;
   const unclearCount = questions.filter((q) => q.status === "unclear").length;
   const hasReadySyllabus = Boolean(syllabus && syllabus.units.length > 0);
+
+  const paperMismatchMap = useMemo(() => {
+    const byPaperId = new Map<string, QuestionRecord[]>();
+    for (const q of questions) {
+      let list = byPaperId.get(q.paperId);
+      if (!list) {
+        list = [];
+        byPaperId.set(q.paperId, list);
+      }
+      list.push(q);
+    }
+    const map = new Map<string, ReturnType<typeof evaluatePaperSubjectMismatch>>();
+    for (const p of papers) {
+      map.set(
+        p.id,
+        evaluatePaperSubjectMismatch({
+          paper: p,
+          syllabus,
+          paperQuestions: byPaperId.get(p.id) ?? [],
+        }),
+      );
+    }
+    return map;
+  }, [papers, syllabus, questions]);
+
+  const mismatchedPapers = useMemo(
+    () =>
+      papers
+        .map((p) => ({
+          paperId: p.id,
+          paperLabel: p.label,
+          check: paperMismatchMap.get(p.id),
+        }))
+        .filter((x) => Boolean(x.check?.excluded))
+        .map((x) => ({
+          paperId: x.paperId,
+          paperLabel: x.paperLabel,
+          reasons: x.check!.reasons,
+        })),
+    [papers, paperMismatchMap],
+  );
+
+  const includedPapers = papers.filter((p) => !paperMismatchMap.get(p.id)?.excluded);
+  const midTermPaperCount = includedPapers.filter((p) => p.paperType === "mid-term").length;
+  const termEndPaperCount = includedPapers.filter((p) => p.paperType === "term-end").length;
   const uploadsBlocked = !config.uploadsEnabled || !config.modelConfigured;
 
   const rankingResult = useMemo(
@@ -1036,6 +1081,12 @@ export function StudyPlannerApp() {
     );
   }
 
+  function handleKeepMismatchedPaper(paperId: string) {
+    updatePapers((prev) =>
+      prev.map((p) => (p.id === paperId ? { ...p, subjectMismatchChoice: "keep" } : p)),
+    );
+  }
+
   function handleDeletePaper(paperId: string) {
     const target = papersDataRef.current.find((p) => p.id === paperId);
     if (target) {
@@ -1132,6 +1183,8 @@ export function StudyPlannerApp() {
               >;
               detectedExamType?: PaperType | null;
               detectedExamHeader?: string | null;
+              detectedCourseCode?: string | null;
+              detectedSubjectName?: string | null;
               trailingOrPending?: boolean;
               startsWithOr?: boolean;
             };
@@ -1228,6 +1281,8 @@ export function StudyPlannerApp() {
           const extractedQuestions = outcome.value.data?.questions ?? [];
           const detectedType = outcome.value.data?.detectedExamType ?? null;
           const detectedHeader = outcome.value.data?.detectedExamHeader ?? null;
+          const detectedCourseCode = outcome.value.data?.detectedCourseCode ?? null;
+          const detectedSubjectName = outcome.value.data?.detectedSubjectName ?? null;
           const trailingOrPending = Boolean(outcome.value.data?.trailingOrPending);
           const startsWithOr = Boolean(outcome.value.data?.startsWithOr);
           const extractedWithoutSyllabus = syllabusForRun.units.length === 0;
@@ -1272,6 +1327,12 @@ export function StudyPlannerApp() {
                       detectedHeaderText: detectedHeader,
                       headerMismatchDismissed: isNewMismatch ? false : p.headerMismatchDismissed,
                     }
+                  : {}),
+                ...(!p.detectedCourseCode && detectedCourseCode
+                  ? { detectedCourseCode }
+                  : {}),
+                ...(!p.detectedSubjectName && detectedSubjectName
+                  ? { detectedSubjectName }
                   : {}),
                 pages: p.pages.map((x) =>
                   x.pageNumber === pg.pageNumber ? { ...x, extracted: true, error: null } : x,
@@ -2414,6 +2475,35 @@ export function StudyPlannerApp() {
                   </button>
                 </div>
 
+                {paperMismatchMap.get(paper.id)?.excluded ? (
+                  <div className="banner banner-warn" role="alert" style={{ marginTop: 10, marginBottom: 0 }}>
+                    <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: 2 }} aria-hidden="true" />
+                    <div style={{ flex: 1 }}>
+                      <div>
+                        <strong>Possible wrong subject:</strong>{" "}
+                        {paperMismatchMap.get(paper.id)!.reasons.join(" ")} Excluded from rankings, paper counts, progress, and export until you choose Keep anyway.
+                      </div>
+                      <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 8 }}>
+                        <button
+                          type="button"
+                          className="btn btn-danger btn-sm"
+                          disabled={extractingKind === "papers"}
+                          onClick={() => handleDeletePaper(paper.id)}
+                        >
+                          Remove paper
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() => handleKeepMismatchedPaper(paper.id)}
+                        >
+                          Keep anyway
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                ) : null}
+
                 {paper.detectedPaperType &&
                 paper.detectedPaperType !== paper.paperType &&
                 !paper.headerMismatchDismissed ? (
@@ -2632,6 +2722,7 @@ export function StudyPlannerApp() {
             doneTopicKeys={doneTopicKeys}
             midTermPaperCount={midTermPaperCount}
             termEndPaperCount={termEndPaperCount}
+            mismatchedPapers={mismatchedPapers}
             onToggleDoneTopic={handleToggleDoneTopic}
             onChangeSortBy={setSortBy}
             onToggleIncludeMidTermInTermEnd={setIncludeMidTermInTermEnd}
@@ -2643,6 +2734,8 @@ export function StudyPlannerApp() {
             }
             onOpenSyllabusTab={() => setActiveTab("syllabus")}
             onAssignUnassignedTopics={(qs) => void handleTagUntaggedQuestions(qs)}
+            onRemoveMismatchedPaper={handleDeletePaper}
+            onKeepMismatchedPaper={handleKeepMismatchedPaper}
           />
         ) : activeTab === "questions" ? (
           <QuestionsEditor

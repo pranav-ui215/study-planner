@@ -98,9 +98,14 @@ export function SyllabusEditor({
 
   return (
     <div>
-      {syllabus.subjectTitle ? (
+      {syllabus.courseCode || syllabus.subjectTitle ? (
         <div style={{ fontSize: "0.9rem", fontWeight: 700, marginBottom: 10 }}>
-          {syllabus.subjectTitle}
+          {syllabus.courseCode ? (
+            <span className="badge badge-accent" style={{ marginRight: 8 }}>
+              {syllabus.courseCode}
+            </span>
+          ) : null}
+          {syllabus.subjectTitle ?? ""}
         </div>
       ) : null}
 

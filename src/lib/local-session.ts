@@ -10,6 +10,9 @@ export interface SavedPaperMeta {
   detectedPaperType?: PaperType | null;
   detectedHeaderText?: string | null;
   headerMismatchDismissed?: boolean;
+  detectedCourseCode?: string | null;
+  detectedSubjectName?: string | null;
+  subjectMismatchChoice?: "keep" | null;
 }
 
 export interface SavedStudySession {
@@ -67,6 +70,9 @@ export function buildSavedSessionPayload(params: {
       ...(p.headerMismatchDismissed !== undefined
         ? { headerMismatchDismissed: p.headerMismatchDismissed }
         : {}),
+      ...(p.detectedCourseCode !== undefined ? { detectedCourseCode: p.detectedCourseCode } : {}),
+      ...(p.detectedSubjectName !== undefined ? { detectedSubjectName: p.detectedSubjectName } : {}),
+      ...(p.subjectMismatchChoice !== undefined ? { subjectMismatchChoice: p.subjectMismatchChoice } : {}),
     })),
     questions: params.questions,
     coveredTopicKeys: Array.from(params.coveredTopicKeys),
@@ -88,6 +94,9 @@ export function restorePapersFromMeta(saved: SavedPaperMeta[]): PaperItem[] {
     ...(m.headerMismatchDismissed !== undefined
       ? { headerMismatchDismissed: m.headerMismatchDismissed }
       : {}),
+    ...(m.detectedCourseCode !== undefined ? { detectedCourseCode: m.detectedCourseCode } : {}),
+    ...(m.detectedSubjectName !== undefined ? { detectedSubjectName: m.detectedSubjectName } : {}),
+    ...(m.subjectMismatchChoice !== undefined ? { subjectMismatchChoice: m.subjectMismatchChoice } : {}),
   }));
 }
 
@@ -137,6 +146,9 @@ export function loadStudySession(
             : null,
         detectedHeaderText: typeof p.detectedHeaderText === "string" ? p.detectedHeaderText : null,
         headerMismatchDismissed: Boolean(p.headerMismatchDismissed),
+        detectedCourseCode: typeof p.detectedCourseCode === "string" ? p.detectedCourseCode : null,
+        detectedSubjectName: typeof p.detectedSubjectName === "string" ? p.detectedSubjectName : null,
+        subjectMismatchChoice: p.subjectMismatchChoice === "keep" ? "keep" : null,
       }));
 
     return {

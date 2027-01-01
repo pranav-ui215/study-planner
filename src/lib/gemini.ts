@@ -1,5 +1,6 @@
 import { GoogleGenAI, ThinkingLevel } from "@google/genai";
 import {
+  MAX_COURSE_CODE_LENGTH,
   MAX_EITHER_OR_BRANCH_LENGTH,
   MAX_EITHER_OR_LENGTH,
   MAX_EXAM_HEADER_LENGTH,
@@ -187,6 +188,10 @@ const SYLLABUS_JSON_SCHEMA = {
       type: ["string", "null"],
       description: `Subject title (under ${MAX_SUBJECT_TITLE_LENGTH} chars), or null if absent.`,
     },
+    courseCode: {
+      type: ["string", "null"],
+      description: `Course code printed on the syllabus (e.g. CS201, BCSE302L, under ${MAX_COURSE_CODE_LENGTH} chars), or null if absent/unreadable.`,
+    },
     units: {
       type: "array",
       description: "Up to 30 units visible on this page.",
@@ -290,6 +295,14 @@ const PAPER_JSON_SCHEMA = {
     detectedExamHeader: {
       type: ["string", "null"],
       description: `Short verbatim header snippet (under ${MAX_EXAM_HEADER_LENGTH} chars) showing the exam type, or null if not clearly printed.`,
+    },
+    detectedCourseCode: {
+      type: ["string", "null"],
+      description: `Course code printed in the paper header (e.g. CS201, BCSE302L, under ${MAX_COURSE_CODE_LENGTH} chars), or null if absent/unreadable. Never guess.`,
+    },
+    detectedSubjectName: {
+      type: ["string", "null"],
+      description: `Subject/course name printed in the paper header (under ${MAX_SUBJECT_TITLE_LENGTH} chars), or null if absent/unreadable. Never guess.`,
     },
     trailingOrPending: {
       type: "boolean",
@@ -412,6 +425,7 @@ async function runExtractSyllabusWithModel(
           "- EXCLUDE guest lecture rows, industry talks, seminar rows, lab experiments, practical lists, assignments, textbooks, reference books, course outcomes, assessment/grading rubrics, and administrative details — even if they share a page with theory units.",
           "- If this page contains ONLY lab experiments, assignments, guest lectures, textbooks, references, assessment/grading rubrics, or administrative details (no theory syllabus units/topics), return {\"subjectTitle\": null, \"units\": [], \"unclearItems\": []}. Do NOT add any unclearItems warnings for non-syllabus pages.",
           "- Unit titles must be concise (under 120 characters).",
+          "- Extract courseCode ONLY if visibly printed on the syllabus (e.g. CS201, BCSE302L). Otherwise return null.",
           "- If a unit continues from an earlier page without repeating its header, use the matching unitNumber from the context provided.",
           "- NEVER guess or invent missing text, unit numbers, or topics.",
           "- If a theory syllabus line is genuinely blurry, cut off, or ambiguous, mark unclear: true with a brief unclearReason and also list it in unclearItems.",
@@ -580,6 +594,7 @@ async function runExtractPaperPageWithModel(
           "- Map unit and topic ONLY to the exact provided syllabus unit number and short topic name (under 80 characters) when clearly matched. If ambiguous or outside the syllabus, set unit and/or topic to null, status: 'unclear', and explain in unclearReasons.",
           "- Keep questionNumber and eitherOrGroup short (under 40 characters).",
           "- For detectedExamType: set 'mid-term' or 'term-end' ONLY when the printed header/title on this page clearly identifies the exam type (for example Mid-term, CAT-I, CAT-II, Sessional -> 'mid-term'; Term-end, FAT, TEE, End-Semester, Final Examination -> 'term-end'). Copy that short header snippet into detectedExamHeader. If no clear header is printed on this page, set both detectedExamType and detectedExamHeader to null. Never guess from marks or question count.",
+          "- For detectedCourseCode and detectedSubjectName: extract ONLY when clearly printed in the paper header/title. If absent, cropped, or unreadable, set them to null. Never guess.",
           "- Output strictly JSON matching the provided schema.",
         ].join("\n"),
         responseMimeType: "application/json",
